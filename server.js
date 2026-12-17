@@ -1,12 +1,19 @@
 const express = require('express');
 const axios = require('axios');
 const crypto = require('crypto');
+const fs = require('fs');
 const { spawn } = require('child_process');
 const ffmpegPath = require('ffmpeg-static');
 const { ZingMp3 } = require('zingmp3-api-full');
 
 const app = express();
 const PORT = process.env.PORT || 5005;
+
+if (ffmpegPath) {
+  try {
+    fs.chmodSync(ffmpegPath, 0o755);
+  } catch (_) {}
+}
 
 const SC_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -18,6 +25,7 @@ const SC_HEADERS = {
 const streamCache = new Map();
 const CACHE_TTL_MS = 15 * 60 * 1000;
 
+let lastPlayError = null;
 let cachedScClientId = null;
 let cachedScClientTime = 0;
 
@@ -110,7 +118,6 @@ async function searchSoundCloud(keyword) {
   const rawTracks = res.data?.collection || [];
   const wantsMix = /(nonstop|mix|remix|dj|medley)/i.test(keyword);
 
-  // Ưu tiên bài hát độ dài bình thường (45s - 10 phút) trước các bản Nonstop dài
   const orderedTracks = [...rawTracks].sort((a, b) => {
     const aLong = !wantsMix && (a.duration || 0) > 600000 ? 1 : 0;
     const bLong = !wantsMix && (b.duration || 0) > 600000 ? 1 : 0;
@@ -119,7 +126,7 @@ async function searchSoundCloud(keyword) {
 
   const debug = {
     total_tracks: rawTracks.length,
-    ffmpeg_ready: Boolean(ffmpegPath),
+    ffmpeg_ready: Boolean(ffmpegPath && fs.existsSync(ffmpegPath)),
     errors: [],
   };
 
@@ -150,6 +157,7 @@ async function searchSoundCloud(keyword) {
               duration: Math.round((t.duration || 0) / 1000),
               url: meta.data.url,
               mode: isDirectMp3 ? 'direct_mp3' : 'ffmpeg_mp3',
+              isHls: proto === 'hls',
               preset: picked.preset || `${proto}:${mime}`,
               referer: 'https://soundcloud.com/',
             },
@@ -175,6 +183,15 @@ async function searchSoundCloud(keyword) {
 app.get('/', (req, res) => res.status(200).send('Xiaozhi Music Proxy OK'));
 app.get('/health', (req, res) => res.status(200).send('OK'));
 
+app.get('/debug_error', (req, res) => {
+  res.json({
+    ffmpeg_path: ffmpegPath || null,
+    ffmpeg_exists: Boolean(ffmpegPath && fs.existsSync(ffmpegPath)),
+    cache_size: streamCache.size,
+    last_play_error: lastPlayError,
+  });
+});
+
 app.get('/stream_pcm', async (req, res) => {
   const song = (req.query.song || '').trim();
   const artist = (req.query.artist || '').trim();
@@ -186,7 +203,7 @@ app.get('/stream_pcm', async (req, res) => {
   let zingLyricId = null;
   let zingReason = '';
 
-  // 1. Thử lấy từ Zing MP3 (và giữ encodeId để lấy lời bài hát .lrc)
+  // 1. Thử lấy từ Zing MP3 trước (và giữ encodeId để lấy lời bài hát .lrc)
   try {
     const search = await ZingMp3.search(keyword);
     const songs = search?.data?.songs || [];
@@ -200,6 +217,7 @@ app.get('/stream_pcm', async (req, res) => {
             const id = saveStreamEntry({
               url: url128,
               mode: 'direct_mp3',
+              isHls: false,
               referer: 'https://zingmp3.vn/',
             });
             return res.json({
@@ -223,13 +241,14 @@ app.get('/stream_pcm', async (req, res) => {
     zingReason = e.message;
   }
 
-  // 2. Lấy nhạc từ SoundCloud (tự chuyển AAC/HLS sang MP3 128kbps cho ESP32)
+  // 2. Dự phòng sang SoundCloud (tự chuyển AAC/HLS sang MP3 128kbps)
   try {
     const sc = await searchSoundCloud(keyword);
     if (sc.track) {
       const id = saveStreamEntry({
         url: sc.track.url,
         mode: sc.track.mode,
+        isHls: sc.track.isHls,
         referer: sc.track.referer,
       });
       return res.json({
@@ -257,11 +276,23 @@ app.get('/stream_pcm', async (req, res) => {
   }
 });
 
+// Phản hồi nhanh cho yêu cầu HEAD từ trình duyệt để không gọi ffmpeg thừa
+app.head('/play/:token', (req, res) => {
+  const id = req.params.token.replace(/\.mp3$/i, '');
+  if (!streamCache.has(id)) {
+    return res.status(404).end();
+  }
+  res.setHeader('Content-Type', 'audio/mpeg');
+  res.setHeader('Accept-Ranges', 'none');
+  res.setHeader('Cache-Control', 'no-cache');
+  return res.status(200).end();
+});
+
 app.get('/play/:token', async (req, res) => {
   const id = req.params.token.replace(/\.mp3$/i, '');
   const entry = streamCache.get(id);
   if (!entry) {
-    return res.status(404).send('Stream link expired');
+    return res.status(404).type('text/plain; charset=utf-8').send('Stream link expired');
   }
 
   try {
@@ -281,7 +312,8 @@ app.get('/play/:token', async (req, res) => {
       if (upstream.headers['content-length']) {
         res.setHeader('Content-Length', upstream.headers['content-length']);
       }
-      upstream.data.on('error', () => {
+      upstream.data.on('error', (err) => {
+        lastPlayError = { time: new Date().toISOString(), mode: 'direct_mp3', msg: err.message };
         if (!res.writableEnded) res.end();
       });
       res.on('close', () => {
@@ -291,72 +323,39 @@ app.get('/play/:token', async (req, res) => {
       return;
     }
 
-    // Chuyển đổi trực tiếp luồng AAC / HLS của SoundCloud sang MP3 128kbps
-    if (!ffmpegPath) {
-      return res.status(500).send('ffmpeg-static missing');
+    if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
+      const msg = `ffmpeg-static missing at path: ${ffmpegPath}`;
+      lastPlayError = { time: new Date().toISOString(), mode: 'ffmpeg_mp3', msg };
+      return res.status(500).type('text/plain; charset=utf-8').send(msg);
     }
 
-    res.setHeader('Content-Type', 'audio/mpeg');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Accept-Ranges', 'none');
-
-    const ff = spawn(ffmpegPath, [
+    const args = [
       '-hide_banner',
       '-loglevel', 'error',
+      '-nostdin',
       '-user_agent', SC_HEADERS['User-Agent'],
+      '-headers', 'Origin: https://soundcloud.com\r\nReferer: https://soundcloud.com/\r\n',
+      '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
+      '-rw_timeout', '15000000',
+      '-analyzeduration', '2000000',
+      '-probesize', '1000000',
+    ];
+    if (entry.isHls || /\.m3u8/i.test(entry.url)) {
+      args.push('-allowed_extensions', 'ALL');
+    }
+    args.push(
       '-i', entry.url,
-      '-vn',
+      '-vn', '-sn', '-dn',
+      '-threads', '1',
       '-c:a', 'libmp3lame',
       '-b:a', '128k',
       '-ar', '44100',
       '-ac', '2',
       '-f', 'mp3',
-      'pipe:1',
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+      'pipe:1'
+    );
 
-    ff.stderr.on('data', (chunk) => {
-      console.error('ffmpeg:', chunk.toString().trim());
-    });
-
-    ff.on('error', (err) => {
-      console.error('ffmpeg spawn error:', err.message);
-      if (!res.headersSent) res.status(500).send('Transcode error');
-      else if (!res.writableEnded) res.end();
-    });
-
-    ff.on('close', () => {
-      if (!res.writableEnded) res.end();
-    });
-
-    res.on('close', () => {
-      if (!res.writableEnded) {
-        try { ff.kill('SIGKILL'); } catch (_) {}
-      }
-    });
-
-    ff.stdout.pipe(res);
-  } catch (err) {
-    console.error('play error:', err.message);
-    if (!res.headersSent) res.status(502).send('Stream failed');
-    else if (!res.writableEnded) res.end();
-  }
-});
-
-app.get('/lyric', async (req, res) => {
-  try {
-    const id = req.query.id;
-    if (!id) return res.status(400).send('');
-    const data = await ZingMp3.getLyric(id);
-    const lrcUrl = data?.data?.file;
-    if (!lrcUrl) return res.status(404).send('');
-    const lrc = await axios.get(lrcUrl, { responseType: 'text', timeout: 10000 });
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.send(lrc.data);
-  } catch (_) {
-    res.status(404).send('');
-  }
-});
-
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Xiaozhi Music Proxy running on port ${PORT} (ffmpeg: ${Boolean(ffmpegPath)})`);
-});
+    const ff = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let started = false;
+    let finished = false;
+    let
