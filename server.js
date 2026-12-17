@@ -1,6 +1,8 @@
 const express = require('express');
 const axios = require('axios');
 const crypto = require('crypto');
+const { spawn } = require('child_process');
+const ffmpegPath = require('ffmpeg-static');
 const { ZingMp3 } = require('zingmp3-api-full');
 
 const app = express();
@@ -12,7 +14,7 @@ const SC_HEADERS = {
   Referer: 'https://soundcloud.com/',
 };
 
-// Bộ nhớ tạm lưu link stream trong 15 phút để ESP32 chỉ cần gọi URL ngắn /play/<id>.mp3
+// Lưu tạm link stream 15 phút để ESP32 gọi URL ngắn /play/<id>.mp3
 const streamCache = new Map();
 const CACHE_TTL_MS = 15 * 60 * 1000;
 
@@ -24,7 +26,7 @@ function saveStreamEntry(entry) {
   for (const [k, v] of streamCache.entries()) {
     if (now - v.createdAt > CACHE_TTL_MS) streamCache.delete(k);
   }
-  if (streamCache.size > 100) {
+  if (streamCache.size > 80) {
     const oldestKey = streamCache.keys().next().value;
     streamCache.delete(oldestKey);
   }
@@ -66,6 +68,30 @@ async function fetchScTracks(keyword, clientId) {
   });
 }
 
+function rankTranscodings(transcodings) {
+  const valid = transcodings.filter((x) => {
+    if (!x || !x.url || x.snipped) return false;
+    const proto = (x.format?.protocol || '').toLowerCase();
+    const mime = (x.format?.mime_type || '').toLowerCase();
+    if (proto.includes('encrypted')) return false;
+    // Loại bỏ audio/mpegurl vì trả về 404 trên SoundCloud API v2
+    if (mime.includes('mpegurl')) return false;
+    return mime.startsWith('audio/mpeg') || mime.startsWith('audio/mp4') || mime.startsWith('audio/ogg');
+  });
+
+  const score = (x) => {
+    const proto = (x.format?.protocol || '').toLowerCase();
+    const mime = (x.format?.mime_type || '').toLowerCase();
+    if (proto === 'progressive' && mime.startsWith('audio/mpeg')) return 1;
+    if (proto === 'hls' && mime.startsWith('audio/mpeg')) return 2;
+    if (proto === 'progressive' && mime.startsWith('audio/mp4')) return 3;
+    if (proto === 'hls' && mime.startsWith('audio/mp4')) return 4;
+    return 5;
+  };
+
+  return valid.sort((a, b) => score(a) - score(b));
+}
+
 async function searchSoundCloud(keyword) {
   let clientId = await getSoundCloudClientId(false);
   let res;
@@ -74,7 +100,6 @@ async function searchSoundCloud(keyword) {
   } catch (err) {
     const status = err.response?.status;
     if (status === 401 || status === 403) {
-      // Làm mới client_id nếu ID cũ hết hạn hoặc khớp nhầm chuỗi
       clientId = await getSoundCloudClientId(true);
       res = await fetchScTracks(keyword, clientId);
     } else {
@@ -82,78 +107,65 @@ async function searchSoundCloud(keyword) {
     }
   }
 
-  const tracks = res.data?.collection || [];
+  const rawTracks = res.data?.collection || [];
+  const wantsMix = /(nonstop|mix|remix|dj|medley)/i.test(keyword);
+
+  // Ưu tiên bài hát độ dài bình thường (45s - 10 phút) trước các bản Nonstop dài
+  const orderedTracks = [...rawTracks].sort((a, b) => {
+    const aLong = !wantsMix && (a.duration || 0) > 600000 ? 1 : 0;
+    const bLong = !wantsMix && (b.duration || 0) > 600000 ? 1 : 0;
+    return aLong - bLong;
+  });
+
   const debug = {
-    total_tracks: tracks.length,
-    client_id_prefix: clientId.slice(0, 6),
-    tried: [],
+    total_tracks: rawTracks.length,
+    ffmpeg_ready: Boolean(ffmpegPath),
     errors: [],
   };
 
-  for (const t of tracks) {
-    const transcodings = t.media?.transcodings || [];
-    const picked =
-      transcodings.find(
-        (x) =>
-          x.format?.protocol === 'progressive' &&
-          (x.format?.mime_type || '').toLowerCase().includes('mpeg') &&
-          !x.snipped
-      ) ||
-      transcodings.find(
-        (x) =>
-          x.format?.protocol === 'hls' &&
-          (x.format?.mime_type || '').toLowerCase().includes('mpeg') &&
-          !x.snipped
-      );
-
-    if (debug.tried.length < 6) {
-      debug.tried.push({
-        title: t.title,
-        policy: t.policy,
-        duration_s: Math.round((t.duration || 0) / 1000),
-        has_auth: Boolean(t.track_authorization),
-        formats: transcodings.map(
-          (x) => `${x.format?.protocol}:${x.format?.mime_type}${x.snipped ? ':SNIP' : ''}`
-        ),
-        picked: picked ? picked.format?.protocol : null,
-      });
-    }
-
+  for (const t of orderedTracks) {
     if (t.policy === 'SNIP' || t.policy === 'BLOCK') continue;
     if (!t.duration || t.duration < 40000) continue;
-    if (!picked?.url) continue;
 
-    try {
-      const params = { client_id: clientId };
-      if (t.track_authorization) {
-        params.track_authorization = t.track_authorization;
+    const candidates = rankTranscodings(t.media?.transcodings || []);
+    for (const picked of candidates) {
+      try {
+        const params = { client_id: clientId };
+        if (t.track_authorization) {
+          params.track_authorization = t.track_authorization;
+        }
+        const meta = await axios.get(picked.url, {
+          params,
+          timeout: 10000,
+          headers: SC_HEADERS,
+        });
+        if (meta.data?.url) {
+          const proto = (picked.format?.protocol || '').toLowerCase();
+          const mime = (picked.format?.mime_type || '').toLowerCase();
+          const isDirectMp3 = proto === 'progressive' && mime.startsWith('audio/mpeg');
+          return {
+            track: {
+              title: t.title || keyword,
+              artist: t.user?.username || '',
+              duration: Math.round((t.duration || 0) / 1000),
+              url: meta.data.url,
+              mode: isDirectMp3 ? 'direct_mp3' : 'ffmpeg_mp3',
+              preset: picked.preset || `${proto}:${mime}`,
+              referer: 'https://soundcloud.com/',
+            },
+            debug,
+          };
+        }
+      } catch (e) {
+        if (debug.errors.length < 10) {
+          debug.errors.push({
+            title: t.title,
+            preset: picked.preset || picked.format?.mime_type,
+            status: e.response?.status || null,
+            msg: e.message,
+          });
+        }
       }
-      const meta = await axios.get(picked.url, {
-        params,
-        timeout: 10000,
-        headers: SC_HEADERS,
-      });
-      if (meta.data?.url) {
-        return {
-          track: {
-            title: t.title || keyword,
-            artist: t.user?.username || '',
-            duration: Math.round((t.duration || 0) / 1000),
-            url: meta.data.url,
-            type: picked.format.protocol, // 'progressive' | 'hls'
-            referer: 'https://soundcloud.com/',
-          },
-          debug,
-        };
-      } else {
-        debug.errors.push({ title: t.title, msg: 'Empty stream URL in meta response' });
-      }
-    } catch (e) {
-      debug.errors.push({
-        title: t.title,
-        status: e.response?.status || null,
-        msg: e.message,
-      });
     }
   }
 
@@ -162,24 +174,6 @@ async function searchSoundCloud(keyword) {
 
 app.get('/', (req, res) => res.status(200).send('Xiaozhi Music Proxy OK'));
 app.get('/health', (req, res) => res.status(200).send('OK'));
-
-app.get('/debug', async (req, res) => {
-  const song = (req.query.song || 'lac troi').trim();
-  try {
-    const result = await searchSoundCloud(song);
-    res.json({
-      found: Boolean(result.track),
-      track_title: result.track?.title || null,
-      track_type: result.track?.type || null,
-      debug: result.debug,
-    });
-  } catch (err) {
-    res.status(500).json({
-      error: err.message,
-      status: err.response?.status || null,
-    });
-  }
-});
 
 app.get('/stream_pcm', async (req, res) => {
   const song = (req.query.song || '').trim();
@@ -192,20 +186,20 @@ app.get('/stream_pcm', async (req, res) => {
   let zingLyricId = null;
   let zingReason = '';
 
-  // 1. Thử lấy từ Zing MP3 trước (và giữ ID bài hát để lấy lời .lrc)
+  // 1. Thử lấy từ Zing MP3 (và giữ encodeId để lấy lời bài hát .lrc)
   try {
     const search = await ZingMp3.search(keyword);
     const songs = search?.data?.songs || [];
     if (songs.length > 0) {
       zingLyricId = songs[0].encodeId || null;
-      for (const item of songs.slice(0, 5)) {
+      for (const item of songs.slice(0, 3)) {
         try {
           const stream = await ZingMp3.getSong(item.encodeId);
           const url128 = stream?.data?.['128'];
           if (stream?.err === 0 && typeof url128 === 'string' && url128.startsWith('http')) {
             const id = saveStreamEntry({
               url: url128,
-              type: 'progressive',
+              mode: 'direct_mp3',
               referer: 'https://zingmp3.vn/',
             });
             return res.json({
@@ -218,9 +212,7 @@ app.get('/stream_pcm', async (req, res) => {
             });
           } else {
             zingReason = String(stream?.msg || `err=${stream?.err}`);
-            if (zingReason.toLowerCase().includes('quốc gia')) {
-              break;
-            }
+            if (zingReason.toLowerCase().includes('quốc gia')) break;
           }
         } catch (e) {
           zingReason = e.message;
@@ -231,13 +223,13 @@ app.get('/stream_pcm', async (req, res) => {
     zingReason = e.message;
   }
 
-  // 2. Dự phòng sang SoundCloud (MP3 full bài)
+  // 2. Lấy nhạc từ SoundCloud (tự chuyển AAC/HLS sang MP3 128kbps cho ESP32)
   try {
     const sc = await searchSoundCloud(keyword);
     if (sc.track) {
       const id = saveStreamEntry({
         url: sc.track.url,
-        type: sc.track.type,
+        mode: sc.track.mode,
         referer: sc.track.referer,
       });
       return res.json({
@@ -246,11 +238,11 @@ app.get('/stream_pcm', async (req, res) => {
         audio_url: `/play/${id}.mp3`,
         lyric_url: zingLyricId ? `/lyric?id=${encodeURIComponent(zingLyricId)}` : '',
         duration: sc.track.duration,
-        source: `soundcloud_${sc.track.type}`,
+        source: `soundcloud_${sc.track.preset}`,
       });
     }
     return res.status(404).json({
-      error: 'No playable MP3 stream found',
+      error: 'No playable stream found',
       zing_reason: zingReason,
       sc_debug: sc.debug,
     });
@@ -272,81 +264,77 @@ app.get('/play/:token', async (req, res) => {
     return res.status(404).send('Stream link expired');
   }
 
-  let aborted = false;
-  res.on('close', () => {
-    if (!res.writableEnded) aborted = true;
-  });
-
   try {
-    if (entry.type === 'hls') {
-      const playlist = await axios.get(entry.url, {
-        timeout: 10000,
-        responseType: 'text',
-        headers: { 'User-Agent': SC_HEADERS['User-Agent'], Referer: entry.referer },
+    if (entry.mode === 'direct_mp3') {
+      const upstream = await axios({
+        method: 'GET',
+        url: entry.url,
+        responseType: 'stream',
+        maxRedirects: 5,
+        timeout: 15000,
+        headers: {
+          'User-Agent': SC_HEADERS['User-Agent'],
+          Referer: entry.referer || 'https://soundcloud.com/',
+        },
       });
-      const segments = playlist.data
-        .split('\n')
-        .map((line) => line.trim())
-        .filter((line) => line && !line.startsWith('#'));
-
-      if (segments.length === 0) {
-        return res.status(502).send('Empty HLS playlist');
+      res.setHeader('Content-Type', upstream.headers['content-type'] || 'audio/mpeg');
+      if (upstream.headers['content-length']) {
+        res.setHeader('Content-Length', upstream.headers['content-length']);
       }
-
-      res.setHeader('Content-Type', 'audio/mpeg');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Accept-Ranges', 'none');
-
-      for (const seg of segments) {
-        if (aborted) break;
-        const segUrl = seg.startsWith('http') ? seg : new URL(seg, entry.url).toString();
-        const chunk = await axios.get(segUrl, {
-          responseType: 'arraybuffer',
-          timeout: 15000,
-          headers: { 'User-Agent': SC_HEADERS['User-Agent'], Referer: entry.referer },
-        });
-        if (aborted) break;
-        const ok = res.write(Buffer.from(chunk.data));
-        if (!ok) {
-          await new Promise((resolve) => {
-            const done = () => {
-              res.off('drain', done);
-              res.off('close', done);
-              resolve();
-            };
-            res.once('drain', done);
-            res.once('close', done);
-          });
-        }
-      }
-      if (!aborted && !res.writableEnded) res.end();
+      upstream.data.on('error', () => {
+        if (!res.writableEnded) res.end();
+      });
+      res.on('close', () => {
+        if (!res.writableEnded) upstream.data.destroy();
+      });
+      upstream.data.pipe(res);
       return;
     }
 
-    // Phát trực tiếp MP3 progressive
-    const upstream = await axios({
-      method: 'GET',
-      url: entry.url,
-      responseType: 'stream',
-      maxRedirects: 5,
-      timeout: 15000,
-      headers: {
-        'User-Agent': SC_HEADERS['User-Agent'],
-        Referer: entry.referer || 'https://soundcloud.com/',
-      },
-    });
-    res.setHeader('Content-Type', upstream.headers['content-type'] || 'audio/mpeg');
-    if (upstream.headers['content-length']) {
-      res.setHeader('Content-Length', upstream.headers['content-length']);
+    // Chuyển đổi trực tiếp luồng AAC / HLS của SoundCloud sang MP3 128kbps
+    if (!ffmpegPath) {
+      return res.status(500).send('ffmpeg-static missing');
     }
-    upstream.data.on('error', (err) => {
-      console.error('upstream stream error:', err.message);
+
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Accept-Ranges', 'none');
+
+    const ff = spawn(ffmpegPath, [
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-user_agent', SC_HEADERS['User-Agent'],
+      '-i', entry.url,
+      '-vn',
+      '-c:a', 'libmp3lame',
+      '-b:a', '128k',
+      '-ar', '44100',
+      '-ac', '2',
+      '-f', 'mp3',
+      'pipe:1',
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+    ff.stderr.on('data', (chunk) => {
+      console.error('ffmpeg:', chunk.toString().trim());
+    });
+
+    ff.on('error', (err) => {
+      console.error('ffmpeg spawn error:', err.message);
+      if (!res.headersSent) res.status(500).send('Transcode error');
+      else if (!res.writableEnded) res.end();
+    });
+
+    ff.on('close', () => {
       if (!res.writableEnded) res.end();
     });
+
     res.on('close', () => {
-      if (!res.writableEnded) upstream.data.destroy();
+      if (!res.writableEnded) {
+        try { ff.kill('SIGKILL'); } catch (_) {}
+      }
     });
-    upstream.data.pipe(res);
+
+    ff.stdout.pipe(res);
   } catch (err) {
     console.error('play error:', err.message);
     if (!res.headersSent) res.status(502).send('Stream failed');
@@ -370,5 +358,5 @@ app.get('/lyric', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Xiaozhi Music Proxy running on port ${PORT}`);
+  console.log(`Xiaozhi Music Proxy running on port ${PORT} (ffmpeg: ${Boolean(ffmpegPath)})`);
 });
