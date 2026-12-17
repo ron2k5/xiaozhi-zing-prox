@@ -2,7 +2,8 @@ const express = require('express');
 const axios = require('axios');
 const crypto = require('crypto');
 const fs = require('fs');
-const { spawn } = require('child_process');
+const os = require('os');
+const { spawn, execFile } = require('child_process');
 const ffmpegPath = require('ffmpeg-static');
 const { ZingMp3 } = require('zingmp3-api-full');
 
@@ -102,7 +103,6 @@ async function searchSoundCloud(keyword) {
       throw err;
     }
   }
-
   const rawTracks = res.data?.collection || [];
   const wantsMix = /(nonstop|mix|remix|dj|medley)/i.test(keyword);
   const orderedTracks = [...rawTracks].sort((a, b) => {
@@ -110,17 +110,9 @@ async function searchSoundCloud(keyword) {
     const bLong = !wantsMix && (b.duration || 0) > 600000 ? 1 : 0;
     return aLong - bLong;
   });
-
-  const debug = {
-    total_tracks: rawTracks.length,
-    ffmpeg_ready: Boolean(ffmpegPath && fs.existsSync(ffmpegPath)),
-    errors: [],
-  };
-
+  const debug = { total_tracks: rawTracks.length, errors: [] };
   for (const t of orderedTracks) {
-    if (t.policy === 'SNIP' || t.policy === 'BLOCK') continue;
-    if (!t.duration || t.duration < 40000) continue;
-
+    if (t.policy === 'SNIP' || t.policy === 'BLOCK' || !t.duration || t.duration < 40000) continue;
     for (const picked of rankTranscodings(t.media?.transcodings || [])) {
       try {
         const params = { client_id: clientId };
@@ -146,12 +138,7 @@ async function searchSoundCloud(keyword) {
         }
       } catch (e) {
         if (debug.errors.length < 10) {
-          debug.errors.push({
-            title: t.title,
-            preset: picked.preset || picked.format?.mime_type,
-            status: e.response?.status || null,
-            msg: e.message,
-          });
+          debug.errors.push({ title: t.title, status: e.response?.status || null, msg: e.message });
         }
       }
     }
@@ -159,15 +146,110 @@ async function searchSoundCloud(keyword) {
   return { track: null, debug };
 }
 
+async function writeToStdin(stream, buf) {
+  if (!stream || stream.destroyed || stream.writableEnded) return false;
+  if (!stream.write(buf)) {
+    await new Promise((resolve) => {
+      const done = () => {
+        stream.off('drain', done);
+        stream.off('error', done);
+        stream.off('close', done);
+        resolve();
+      };
+      stream.once('drain', done);
+      stream.once('error', done);
+      stream.once('close', done);
+    });
+  }
+  return !stream.destroyed && !stream.writableEnded;
+}
+
+async function feedHlsToFfmpeg(playlistUrl, ff, referer, state) {
+  const hdrs = { 'User-Agent': SC_HEADERS['User-Agent'], Referer: referer || 'https://soundcloud.com/' };
+  let url = playlistUrl;
+  let text = (await axios.get(url, { responseType: 'text', timeout: 10000, headers: hdrs, signal: state.ac.signal })).data;
+
+  if (text.includes('#EXT-X-STREAM-INF')) {
+    const next = text.split('\n').map((l) => l.trim()).find((l) => l && !l.startsWith('#'));
+    if (!next) throw new Error('Empty master HLS playlist');
+    url = next.startsWith('http') ? next : new URL(next, url).toString();
+    text = (await axios.get(url, { responseType: 'text', timeout: 10000, headers: hdrs, signal: state.ac.signal })).data;
+  }
+
+  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  const items = [];
+  let nextRange = null;
+  let lastEnd = 0;
+
+  for (const line of lines) {
+    if (line.startsWith('#EXT-X-MAP:')) {
+      const uriM = line.match(/URI="([^"]+)"/i);
+      if (uriM) {
+        let range = null;
+        const brM = line.match(/BYTERANGE="(\d+)(?:@(\d+))?"/i);
+        if (brM) {
+          const len = parseInt(brM[1], 10);
+          const start = brM[2] !== undefined ? parseInt(brM[2], 10) : 0;
+          range = `bytes=${start}-${start + len - 1}`;
+        }
+        items.push({ url: uriM[1].startsWith('http') ? uriM[1] : new URL(uriM[1], url).toString(), range });
+      }
+    } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
+      const brM = line.slice(17).match(/(\d+)(?:@(\d+))?/);
+      if (brM) {
+        const len = parseInt(brM[1], 10);
+        const start = brM[2] !== undefined ? parseInt(brM[2], 10) : lastEnd;
+        lastEnd = start + len;
+        nextRange = `bytes=${start}-${lastEnd - 1}`;
+      }
+    } else if (!line.startsWith('#')) {
+      items.push({ url: line.startsWith('http') ? line : new URL(line, url).toString(), range: nextRange });
+      nextRange = null;
+    }
+  }
+
+  if (items.length === 0) throw new Error('Empty HLS segments');
+  for (const seg of items) {
+    if (state.aborted || ff.stdin.destroyed) break;
+    const resp = await axios.get(seg.url, {
+      responseType: 'arraybuffer',
+      timeout: 15000,
+      headers: seg.range ? { ...hdrs, Range: seg.range } : hdrs,
+      signal: state.ac.signal,
+    });
+    if (state.aborted || ff.stdin.destroyed) break;
+    if (!(await writeToStdin(ff.stdin, Buffer.from(resp.data)))) break;
+  }
+  if (!ff.stdin.destroyed && !ff.stdin.writableEnded) ff.stdin.end();
+}
+
 app.get('/', (req, res) => res.status(200).send('Xiaozhi Music Proxy OK'));
 app.get('/health', (req, res) => res.status(200).send('OK'));
 
 app.get('/debug_error', (req, res) => {
-  res.json({
+  res.json({ ffmpeg_path: ffmpegPath || null, cache_size: streamCache.size, last_play_error: lastPlayError });
+});
+
+app.get('/debug_ffmpeg', (req, res) => {
+  const mem = process.memoryUsage();
+  const info = {
     ffmpeg_path: ffmpegPath || null,
     ffmpeg_exists: Boolean(ffmpegPath && fs.existsSync(ffmpegPath)),
-    cache_size: streamCache.size,
-    last_play_error: lastPlayError,
+    arch: os.arch(),
+    platform: os.platform(),
+    rss_mb: Math.round(mem.rss / 1048576),
+    free_mb: Math.round(os.freemem() / 1048576),
+    total_mb: Math.round(os.totalmem() / 1048576),
+  };
+  if (!info.ffmpeg_exists) return res.json({ ...info, test: 'missing' });
+  execFile(ffmpegPath, ['-version'], { timeout: 5000 }, (err, stdout, stderr) => {
+    res.json({
+      ...info,
+      exit_code: err ? err.code : 0,
+      signal: err ? err.signal : null,
+      stdout: (stdout || '').split('\n').slice(0, 3).join(' | '),
+      stderr: (stderr || '').slice(0, 400),
+    });
   });
 });
 
@@ -179,7 +261,6 @@ app.get('/stream_pcm', async (req, res) => {
 
   let zingLyricId = null;
   let zingReason = '';
-
   try {
     const search = await ZingMp3.search(keyword);
     const songs = search?.data?.songs || [];
@@ -192,52 +273,32 @@ app.get('/stream_pcm', async (req, res) => {
           if (stream?.err === 0 && typeof url128 === 'string' && url128.startsWith('http')) {
             const id = saveStreamEntry({ url: url128, mode: 'direct_mp3', isHls: false, referer: 'https://zingmp3.vn/' });
             return res.json({
-              title: item.title || song,
-              artist: item.artistsNames || artist || '',
-              audio_url: `/play/${id}.mp3`,
-              lyric_url: item.encodeId ? `/lyric?id=${encodeURIComponent(item.encodeId)}` : '',
-              duration: item.duration || 0,
-              source: 'zingmp3',
+              title: item.title || song, artist: item.artistsNames || artist || '',
+              audio_url: `/play/${id}.mp3`, lyric_url: `/lyric?id=${encodeURIComponent(item.encodeId)}`,
+              duration: item.duration || 0, source: 'zingmp3',
             });
           }
           zingReason = String(stream?.msg || `err=${stream?.err}`);
           if (zingReason.toLowerCase().includes('quốc gia')) break;
-        } catch (e) {
-          zingReason = e.message;
-        }
+        } catch (e) { zingReason = e.message; }
       }
     }
-  } catch (e) {
-    zingReason = e.message;
-  }
+  } catch (e) { zingReason = e.message; }
 
   try {
     const sc = await searchSoundCloud(keyword);
     if (sc.track) {
-      const id = saveStreamEntry({
-        url: sc.track.url,
-        mode: sc.track.mode,
-        isHls: sc.track.isHls,
-        referer: sc.track.referer,
-      });
+      const id = saveStreamEntry({ url: sc.track.url, mode: sc.track.mode, isHls: sc.track.isHls, referer: sc.track.referer });
       return res.json({
-        title: sc.track.title,
-        artist: sc.track.artist,
+        title: sc.track.title, artist: sc.track.artist,
         audio_url: `/play/${id}.mp3`,
         lyric_url: zingLyricId ? `/lyric?id=${encodeURIComponent(zingLyricId)}` : '',
-        duration: sc.track.duration,
-        source: `soundcloud_${sc.track.preset}`,
+        duration: sc.track.duration, source: `soundcloud_${sc.track.preset}`,
       });
     }
     return res.status(404).json({ error: 'No playable stream found', zing_reason: zingReason, sc_debug: sc.debug });
   } catch (err) {
-    console.error('SoundCloud error:', err.message);
-    return res.status(502).json({
-      error: 'Both Zing MP3 and SoundCloud failed',
-      zing_reason: zingReason,
-      sc_status: err.response?.status || null,
-      sc_reason: err.message,
-    });
+    return res.status(502).json({ error: 'Both sources failed', zing_reason: zingReason, sc_reason: err.message });
   }
 });
 
@@ -258,66 +319,52 @@ app.get('/play/:token', async (req, res) => {
   try {
     if (entry.mode === 'direct_mp3') {
       const upstream = await axios({
-        method: 'GET',
-        url: entry.url,
-        responseType: 'stream',
-        maxRedirects: 5,
-        timeout: 15000,
+        method: 'GET', url: entry.url, responseType: 'stream', maxRedirects: 5, timeout: 15000,
         headers: { 'User-Agent': SC_HEADERS['User-Agent'], Referer: entry.referer || 'https://soundcloud.com/' },
       });
       res.setHeader('Content-Type', upstream.headers['content-type'] || 'audio/mpeg');
       if (upstream.headers['content-length']) res.setHeader('Content-Length', upstream.headers['content-length']);
-      upstream.data.on('error', (err) => {
-        lastPlayError = { time: new Date().toISOString(), mode: 'direct_mp3', msg: err.message };
-        if (!res.writableEnded) res.end();
-      });
-      res.on('close', () => {
-        if (!res.writableEnded) upstream.data.destroy();
-      });
+      upstream.data.on('error', () => { if (!res.writableEnded) res.end(); });
+      res.on('close', () => { if (!res.writableEnded) upstream.data.destroy(); });
       upstream.data.pipe(res);
       return;
     }
 
     if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
-      const msg = `ffmpeg-static missing at path: ${ffmpegPath}`;
-      lastPlayError = { time: new Date().toISOString(), mode: 'ffmpeg_mp3', msg };
-      return res.status(500).type('text/plain; charset=utf-8').send(msg);
+      return res.status(500).type('text/plain; charset=utf-8').send(`ffmpeg-static missing: ${ffmpegPath}`);
     }
 
     const args = [
-      '-hide_banner', '-loglevel', 'error', '-nostdin',
-      '-user_agent', SC_HEADERS['User-Agent'],
-      '-headers', 'Origin: https://soundcloud.com\r\nReferer: https://soundcloud.com/\r\n',
-      '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
-      '-rw_timeout', '15000000',
-      '-analyzeduration', '2000000',
-      '-probesize', '1000000',
+      '-hide_banner', '-loglevel', 'warning',
+      '-fflags', '+genpts', '-analyzeduration', '1500000', '-probesize', '524288',
+      '-i', 'pipe:0',
+      '-vn', '-sn', '-dn', '-threads', '1',
+      '-c:a', 'libmp3lame', '-b:a', '128k', '-ar', '44100', '-ac', '2',
+      '-f', 'mp3', 'pipe:1',
     ];
-    if (entry.isHls || /\.m3u8/i.test(entry.url)) args.push('-allowed_extensions', 'ALL');
-    args.push('-i', entry.url, '-vn', '-sn', '-dn', '-threads', '1', '-c:a', 'libmp3lame', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-f', 'mp3', 'pipe:1');
 
-    const ff = spawn(ffmpegPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const state = { aborted: false, finished: false, ac: new AbortController() };
+    const ff = spawn(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    ff.stdin.on('error', () => {});
     let started = false;
-    let finished = false;
     let stderrBuf = '';
 
     const cleanup = () => {
-      if (!ff.killed) {
-        try { ff.kill('SIGKILL'); } catch (_) {}
-      }
+      try { state.ac.abort(); } catch (_) {}
+      if (!ff.killed) { try { ff.kill('SIGKILL'); } catch (_) {} }
     };
 
     const sendFail = (status, msg) => {
-      lastPlayError = { time: new Date().toISOString(), mode: 'ffmpeg_mp3', status, is_hls: Boolean(entry.isHls), msg };
+      lastPlayError = { time: new Date().toISOString(), status, is_hls: Boolean(entry.isHls), msg };
       console.error('play failed:', lastPlayError);
-      if (!finished && !res.headersSent) {
-        finished = true;
+      if (!state.finished && !res.headersSent) {
+        state.finished = true;
         res.status(status).type('text/plain; charset=utf-8').send(msg);
       }
     };
 
     const startTimer = setTimeout(() => {
-      if (!started && !finished) {
+      if (!started && !state.finished) {
         cleanup();
         sendFail(504, `ffmpeg timeout after 25s.\nstderr:\n${stderrBuf || '(empty)'}`);
       }
@@ -326,23 +373,21 @@ app.get('/play/:token', async (req, res) => {
     ff.stderr.on('data', (chunk) => {
       const text = chunk.toString();
       if (stderrBuf.length < 2000) stderrBuf += text;
-      console.error('ffmpeg:', text.trim());
     });
 
     ff.stdout.on('data', (chunk) => {
-      if (finished) return;
+      if (state.finished) return;
       if (!started) {
         started = true;
         clearTimeout(startTimer);
         res.setHeader('Content-Type', 'audio/mpeg');
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('Accept-Ranges', 'none');
-        res.setHeader('X-Content-Type-Options', 'nosniff');
         res.flushHeaders();
       }
       if (!res.write(chunk)) {
         ff.stdout.pause();
-        res.once('drain', () => { if (!finished) ff.stdout.resume(); });
+        res.once('drain', () => { if (!state.finished) ff.stdout.resume(); });
       }
     });
 
@@ -352,12 +397,14 @@ app.get('/play/:token', async (req, res) => {
       sendFail(500, `ffmpeg spawn error: ${err.message}`);
     });
 
-    ff.on('close', (code) => {
+    ff.on('close', (code, signal) => {
       clearTimeout(startTimer);
+      try { state.ac.abort(); } catch (_) {}
       if (!started) {
-        sendFail(502, `ffmpeg exited with code ${code} without audio.\nstderr:\n${stderrBuf || '(empty)'}`);
-      } else if (!finished) {
-        finished = true;
+        const mem = process.memoryUsage();
+        sendFail(502, `ffmpeg exited with code=${code} signal=${signal} rss=${Math.round(mem.rss / 1048576)}MB\nstderr:\n${stderrBuf || '(empty)'}`);
+      } else if (!state.finished) {
+        state.finished = true;
         if (!res.writableEnded) res.end();
       }
     });
@@ -365,10 +412,36 @@ app.get('/play/:token', async (req, res) => {
     res.on('close', () => {
       clearTimeout(startTimer);
       if (!res.writableEnded) {
-        finished = true;
+        state.aborted = true;
+        state.finished = true;
         cleanup();
       }
     });
+
+    if (entry.isHls || /\.m3u8/i.test(entry.url)) {
+      feedHlsToFfmpeg(entry.url, ff, entry.referer, state).catch((err) => {
+        if (state.aborted || state.finished) return;
+        clearTimeout(startTimer);
+        cleanup();
+        sendFail(502, `HLS feed error: ${err.message}\nstderr:\n${stderrBuf || '(empty)'}`);
+        if (res.headersSent && !res.writableEnded) res.end();
+      });
+    } else {
+      axios({
+        method: 'GET', url: entry.url, responseType: 'stream', maxRedirects: 5, timeout: 15000,
+        headers: { 'User-Agent': SC_HEADERS['User-Agent'], Referer: entry.referer || 'https://soundcloud.com/' },
+        signal: state.ac.signal,
+      }).then((upstream) => {
+        upstream.data.on('error', () => { if (!ff.stdin.destroyed) ff.stdin.end(); });
+        upstream.data.pipe(ff.stdin);
+      }).catch((err) => {
+        if (state.aborted || state.finished) return;
+        clearTimeout(startTimer);
+        cleanup();
+        sendFail(502, `Upstream feed error: ${err.message}\nstderr:\n${stderrBuf || '(empty)'}`);
+        if (res.headersSent && !res.writableEnded) res.end();
+      });
+    }
   } catch (err) {
     lastPlayError = { time: new Date().toISOString(), msg: err.message };
     if (!res.headersSent) res.status(502).type('text/plain; charset=utf-8').send(`Stream failed: ${err.message}`);
@@ -392,5 +465,5 @@ app.get('/lyric', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Xiaozhi Music Proxy running on port ${PORT} (ffmpeg: ${Boolean(ffmpegPath && fs.existsSync(ffmpegPath))})`);
+  console.log(`Xiaozhi Music Proxy running on port ${PORT}`);
 });
