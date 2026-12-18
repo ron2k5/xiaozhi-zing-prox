@@ -17,7 +17,8 @@ if (ffmpegPath) {
 }
 
 const TMP_AUDIO_DIR = path.join(os.tmpdir(), 'xiaozhi_mp3');
-const YTDLP_PATH = path.join(os.tmpdir(), 'yt-dlp');
+const YTDLP_PY_PATH = path.join(os.tmpdir(), 'yt-dlp-zipapp');
+const YTDLP_BIN_PATH = path.join(os.tmpdir(), 'yt-dlp-bin');
 const YT_COOKIE_FILE = path.join(os.tmpdir(), 'yt_cookies.txt');
 try { fs.mkdirSync(TMP_AUDIO_DIR, { recursive: true }); } catch (_) {}
 
@@ -32,6 +33,7 @@ const SC_HEADERS = {
 
 const streamCache = new Map();
 const frameCache = new Map();
+const ytSearchCache = new Map();
 const CACHE_TTL_MS = 15 * 60 * 1000;
 const FRAME_TTL_MS = 30 * 60 * 1000;
 
@@ -45,7 +47,7 @@ let ytCookieInit = false;
 let ytCookiePath = null;
 
 let ytDlpReadyPromise = null;
-let ytDlpSupportsJsRuntime = false;
+let ytDlpInfo = null; // { usePython, pythonVer, binPath, supportsJsRuntime }
 
 function removeTmpFile(fp) {
   if (!fp) return;
@@ -72,7 +74,6 @@ function getYtCookieFile() {
   if (!raw) return null;
 
   try {
-    // Ho tro ca JSON (tu Cookie-Editor) lan Netscape cookies.txt
     if (raw.startsWith('# Netscape') || raw.includes('\tTRUE\t') || raw.includes('\tFALSE\t')) {
       fs.writeFileSync(YT_COOKIE_FILE, raw, { mode: 0o600 });
       ytCookieCount = raw.split('\n').filter((l) => l.trim() && !l.startsWith('#')).length;
@@ -108,46 +109,84 @@ function getYtCookieFile() {
   return ytCookiePath;
 }
 
+function detectPython3() {
+  return new Promise((resolve) => {
+    execFile('python3', ['--version'], { timeout: 3000 }, (err, stdout, stderr) => {
+      if (err) return resolve(null);
+      const out = `${stdout || ''} ${stderr || ''}`.trim();
+      const m = out.match(/Python\s+(\d+)\.(\d+)/i);
+      if (!m) return resolve(null);
+      const major = parseInt(m[1], 10);
+      const minor = parseInt(m[2], 10);
+      if (major > 3 || (major === 3 && minor >= 9)) {
+        return resolve(`${major}.${minor}`);
+      }
+      return resolve(null);
+    });
+  });
+}
+
+async function downloadFile(url, destPath) {
+  const partPath = `${destPath}.part`;
+  const resp = await axios.get(url, {
+    responseType: 'stream',
+    maxRedirects: 5,
+    timeout: 60000,
+    headers: { 'User-Agent': SC_HEADERS['User-Agent'] },
+  });
+  await new Promise((resolve, reject) => {
+    const ws = fs.createWriteStream(partPath);
+    resp.data.on('error', reject);
+    ws.on('error', reject);
+    ws.on('finish', resolve);
+    resp.data.pipe(ws);
+  });
+  fs.chmodSync(partPath, 0o755);
+  fs.renameSync(partPath, destPath);
+}
+
 async function ensureYtDlp() {
-  try {
-    if (fs.existsSync(YTDLP_PATH) && fs.statSync(YTDLP_PATH).size > 5 * 1024 * 1024) {
-      return YTDLP_PATH;
-    }
-  } catch (_) {}
+  if (ytDlpInfo && fs.existsSync(ytDlpInfo.binPath)) {
+    return ytDlpInfo;
+  }
 
   if (!ytDlpReadyPromise) {
     ytDlpReadyPromise = (async () => {
-      const binName = os.arch() === 'arm64' ? 'yt-dlp_linux_aarch64' : 'yt-dlp_linux';
-      const url = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${binName}`;
-      const partPath = `${YTDLP_PATH}.part`;
-      console.log(`[yt-dlp] Downloading ${url} ...`);
-      const resp = await axios.get(url, {
-        responseType: 'stream',
-        maxRedirects: 5,
-        timeout: 60000,
-        headers: { 'User-Agent': SC_HEADERS['User-Agent'] },
-      });
-      await new Promise((resolve, reject) => {
-        const ws = fs.createWriteStream(partPath);
-        resp.data.on('error', reject);
-        ws.on('error', reject);
-        ws.on('finish', resolve);
-        resp.data.pipe(ws);
-      });
-      fs.chmodSync(partPath, 0o755);
-      fs.renameSync(partPath, YTDLP_PATH);
+      const pyVer = await detectPython3();
+      const usePython = Boolean(pyVer);
+      const binPath = usePython ? YTDLP_PY_PATH : YTDLP_BIN_PATH;
+      const minBytes = usePython ? 1500000 : 5000000;
 
-      await new Promise((resolve) => {
-        execFile(YTDLP_PATH, ['--help'], { timeout: 8000, maxBuffer: 2 * 1024 * 1024 }, (_err, stdout) => {
-          ytDlpSupportsJsRuntime = Boolean(stdout && stdout.includes('--js-runtimes'));
-          console.log(`[yt-dlp] Ready at ${YTDLP_PATH} (js-runtimes=${ytDlpSupportsJsRuntime})`);
-          resolve();
+      let needDownload = true;
+      try {
+        if (fs.existsSync(binPath) && fs.statSync(binPath).size > minBytes) {
+          needDownload = false;
+        }
+      } catch (_) {}
+
+      if (needDownload) {
+        const asset = usePython
+          ? 'yt-dlp'
+          : (os.arch() === 'arm64' ? 'yt-dlp_linux_aarch64' : 'yt-dlp_linux');
+        const url = `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${asset}`;
+        console.log(`[yt-dlp] Downloading ${asset} (python3=${pyVer || 'none'}) ...`);
+        await downloadFile(url, binPath);
+      }
+
+      const cmd = usePython ? 'python3' : binPath;
+      const helpArgs = usePython ? [binPath, '--help'] : ['--help'];
+      const supportsJsRuntime = await new Promise((resolve) => {
+        execFile(cmd, helpArgs, { timeout: 12000, maxBuffer: 2 * 1024 * 1024 }, (_err, stdout) => {
+          resolve(Boolean(stdout && stdout.includes('--js-runtimes')));
         });
       });
-      return YTDLP_PATH;
+
+      ytDlpInfo = { usePython, pythonVer: pyVer, binPath, supportsJsRuntime };
+      console.log(`[yt-dlp] Ready mode=${usePython ? `python3(${pyVer})` : 'standalone'} js-runtimes=${supportsJsRuntime}`);
+      return ytDlpInfo;
     })().catch((err) => {
       ytDlpReadyPromise = null;
-      lastYtError = `yt-dlp download failed: ${err.message}`;
+      lastYtError = `yt-dlp init failed: ${err.message}`;
       console.error(lastYtError);
       return null;
     });
@@ -212,20 +251,20 @@ function scoreTrackTitle(title, keyword, durationSec) {
 /*  YouTube Search + Audio (via yt-dlp)                               */
 /* ================================================================== */
 
-function runYtDlpExtract(ytDlpBin, videoUrl, cookieFile, playerClients) {
+function runYtDlpExtract(info, videoUrl, cookieFile, playerClients, timeoutMs = 22000) {
   return new Promise((resolve, reject) => {
+    const t0 = Date.now();
     const args = [
       '--no-playlist',
-      '--no-warnings',
       '--no-check-certificates',
       '--socket-timeout', '10',
-      '-f', 'bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http]/bestaudio/best',
+      '-f', 'bestaudio[ext=m4a]/bestaudio/best',
       '--extractor-args', `youtube:player_client=${playerClients}`,
       '--print', '%(protocol)s',
       '--print', '%(http_headers.User-Agent)s',
       '--print', '%(url)s',
     ];
-    if (ytDlpSupportsJsRuntime) {
+    if (info.supportsJsRuntime) {
       args.push('--js-runtimes', 'node');
     }
     if (cookieFile) {
@@ -233,19 +272,45 @@ function runYtDlpExtract(ytDlpBin, videoUrl, cookieFile, playerClients) {
     }
     args.push(videoUrl);
 
-    execFile(ytDlpBin, args, { timeout: 14000, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const cmd = info.usePython ? 'python3' : info.binPath;
+    const cmdArgs = info.usePython ? [info.binPath, ...args] : args;
+
+    execFile(cmd, cmdArgs, { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const ms = Date.now() - t0;
+      const errLines = (stderr || '').trim().split('\n').map((l) => l.trim()).filter(Boolean);
+      const shortStderr = errLines.slice(-4).join(' | ');
+
       if (err) {
-        const msg = (stderr || err.message || '').trim().split('\n').slice(-2).join(' | ');
-        return reject(new Error(msg || err.message));
+        const meta = `code=${err.code} signal=${err.signal || 'none'} killed=${Boolean(err.killed)} ms=${ms}`;
+        return reject(new Error(`${meta} | ${shortStderr || err.message}`));
       }
+
       const lines = (stdout || '').split('\n').map((l) => l.trim()).filter(Boolean);
       const url = lines.find((l) => l.startsWith('http://') || l.startsWith('https://'));
-      if (!url) return reject(new Error('yt-dlp returned no audio URL'));
+      if (!url) {
+        return reject(new Error(`no audio URL (ms=${ms}) | ${shortStderr}`));
+      }
       const protocol = (lines[0] && !lines[0].startsWith('http')) ? lines[0].toLowerCase() : 'https';
       const userAgent = (lines[1] && !lines[1].startsWith('http') && lines[1] !== 'NA') ? lines[1] : SC_HEADERS['User-Agent'];
-      resolve({ url, protocol, userAgent });
+      resolve({ url, protocol, userAgent, ms, stderr: shortStderr });
     });
   });
+}
+
+async function cachedYtSearch(keyword) {
+  const key = normalizeText(keyword);
+  const now = Date.now();
+  const cached = ytSearchCache.get(key);
+  if (cached && now - cached.createdAt < FRAME_TTL_MS) {
+    return cached.videos;
+  }
+  const res = await withTimeout(ytSearch(keyword), 12000, 'yt-search');
+  const videos = (res?.videos || []).filter((v) => v && v.videoId && !v.live && (v.seconds || 0) >= 35);
+  if (videos.length > 0) {
+    if (ytSearchCache.size >= 50) ytSearchCache.delete(ytSearchCache.keys().next().value);
+    ytSearchCache.set(key, { videos, createdAt: now });
+  }
+  return videos;
 }
 
 async function searchYouTube(keyword) {
@@ -253,8 +318,7 @@ async function searchYouTube(keyword) {
   let ytReason = '';
 
   try {
-    const res = await withTimeout(ytSearch(keyword), 8000, 'yt-search');
-    const videos = (res?.videos || []).filter((v) => v && v.videoId && !v.live && (v.seconds || 0) >= 35);
+    const videos = await cachedYtSearch(keyword);
     if (videos.length === 0) {
       return { ytMeta: null, track: null, ytReason: 'No YouTube videos found' };
     }
@@ -276,49 +340,35 @@ async function searchYouTube(keyword) {
       return { ytMeta, track: null, ytReason: 'YT audio disabled by env' };
     }
 
-    const ytDlpBin = await ensureYtDlp();
-    if (!ytDlpBin) {
+    const info = await ensureYtDlp();
+    if (!info) {
       return { ytMeta, track: null, ytReason: lastYtError || 'yt-dlp unavailable' };
     }
 
     const cookieFile = getYtCookieFile();
-    const attempts = cookieFile
-      ? [
-          { cookies: cookieFile, clients: 'tv,web,mweb' },
-          { cookies: null, clients: 'android_vr,tv' },
-        ]
-      : [{ cookies: null, clients: 'android_vr,tv,web' }];
+    const clients = cookieFile ? 'tv,mweb,web' : 'android_vr,tv';
+    const videoUrl = `https://www.youtube.com/watch?v=${top.videoId}`;
 
-    for (const v of ordered.slice(0, 2)) {
-      const videoUrl = `https://www.youtube.com/watch?v=${v.videoId}`;
-      for (const att of attempts) {
-        try {
-          const ext = await runYtDlpExtract(ytDlpBin, videoUrl, att.cookies, att.clients);
-          ytMeta = {
-            videoId: v.videoId,
-            title: v.title || keyword,
-            artist: v.author?.name || '',
-            duration: v.seconds || 0,
-            frames: buildYtFrames(v.videoId, 240),
-          };
-          lastYtError = null;
-          return {
-            ytMeta,
-            track: {
-              mode: 'ffmpeg_mp3',
-              isHls: ext.protocol.includes('m3u8'),
-              url: ext.url,
-              userAgent: ext.userAgent,
-              duration: ytMeta.duration,
-              referer: 'https://www.youtube.com/',
-            },
-            ytReason: '',
-          };
-        } catch (e) {
-          ytReason = e.message;
-          lastYtError = e.message;
-        }
-      }
+    try {
+      const ext = await runYtDlpExtract(info, videoUrl, cookieFile, clients, 22000);
+      lastYtError = null;
+      console.log(`[YT] Extracted ${top.videoId} in ${ext.ms}ms (${ext.protocol})`);
+      return {
+        ytMeta,
+        track: {
+          mode: 'ffmpeg_mp3',
+          isHls: ext.protocol.includes('m3u8'),
+          url: ext.url,
+          userAgent: ext.userAgent,
+          duration: ytMeta.duration,
+          referer: 'https://www.youtube.com/',
+        },
+        ytReason: '',
+      };
+    } catch (e) {
+      ytReason = e.message;
+      lastYtError = e.message;
+      console.warn(`[YT] Failed ${top.videoId}: ${e.message}`);
     }
   } catch (e) {
     ytReason = e.message;
@@ -716,15 +766,16 @@ function saveStreamEntry(entry) {
 /*  HTTP Routes                                                       */
 /* ================================================================== */
 
-app.get('/', (req, res) => res.status(200).send('Xiaozhi YouTube + MV Proxy v2.2 OK'));
+app.get('/', (req, res) => res.status(200).send('Xiaozhi YouTube + MV Proxy v2.3 OK'));
 app.get('/health', (req, res) => res.status(200).send('OK'));
 
 app.get('/debug_error', (req, res) => {
   res.json({
-    version: '2.2',
+    version: '2.3',
     ffmpeg_path: ffmpegPath || null,
-    yt_dlp_ready: Boolean(fs.existsSync(YTDLP_PATH)),
-    yt_dlp_js_runtime: ytDlpSupportsJsRuntime,
+    yt_dlp_ready: Boolean(ytDlpInfo && fs.existsSync(ytDlpInfo.binPath)),
+    yt_dlp_mode: ytDlpInfo ? (ytDlpInfo.usePython ? `python3_${ytDlpInfo.pythonVer}` : 'standalone_bin') : 'not_ready',
+    yt_dlp_js_runtime: Boolean(ytDlpInfo?.supportsJsRuntime),
     has_yt_cookies: Boolean(getYtCookieFile()),
     yt_cookie_count: ytCookieCount,
     stream_cache: streamCache.size,
@@ -732,6 +783,41 @@ app.get('/debug_error', (req, res) => {
     last_yt_error: lastYtError,
     last_play_error: lastPlayError,
   });
+});
+
+app.get('/debug_yt', async (req, res) => {
+  const id = (req.query.id || 'Llw9Q6akRo4').trim();
+  const useCookie = req.query.nocookie !== '1';
+  const cookieFile = useCookie ? getYtCookieFile() : null;
+  const clients = (req.query.clients || (cookieFile ? 'tv,mweb,web' : 'android_vr,tv')).trim();
+
+  const info = await ensureYtDlp();
+  if (!info) {
+    return res.status(500).json({ ok: false, error: lastYtError || 'yt-dlp unavailable' });
+  }
+
+  const videoUrl = `https://www.youtube.com/watch?v=${id}`;
+  try {
+    const ext = await runYtDlpExtract(info, videoUrl, cookieFile, clients, 25000);
+    return res.json({
+      ok: true,
+      mode: info.usePython ? `python3_${info.pythonVer}` : 'standalone_bin',
+      clients,
+      used_cookie: Boolean(cookieFile),
+      ms: ext.ms,
+      protocol: ext.protocol,
+      url_preview: ext.url.slice(0, 90) + '...',
+      stderr: ext.stderr || '',
+    });
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      mode: info.usePython ? `python3_${info.pythonVer}` : 'standalone_bin',
+      clients,
+      used_cookie: Boolean(cookieFile),
+      error: err.message,
+    });
+  }
 });
 
 app.get('/debug_ffmpeg', (req, res) => {
@@ -945,7 +1031,6 @@ app.get('/play/:token', async (req, res) => {
   const entry = streamCache.get(id);
   if (!entry) return res.status(404).type('text/plain; charset=utf-8').send('Stream link expired');
 
-  // Chờ tối đa 12 giây để lấy file MP3 đã nén sẵn có Content-Length thật
   if (!entry.filePath && entry.prepPromise) {
     await Promise.race([entry.prepPromise, new Promise((r) => setTimeout(r, 12000))]);
   }
@@ -1128,7 +1213,7 @@ app.get('/lyric', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Xiaozhi YouTube + MV Proxy v2.2 running on port ${PORT}`);
+  console.log(`Xiaozhi YouTube + MV Proxy v2.3 running on port ${PORT}`);
   getYtCookieFile();
   ensureYtDlp();
 });
