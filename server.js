@@ -32,6 +32,10 @@ const WARP_SOCKS_PORT = 40000;
 const WARP_SOCKS_URL = `socks5h://127.0.0.1:${WARP_SOCKS_PORT}`;
 const WARP_PORTS = [2408, 500, 1701, 4500];
 
+const DEFAULT_YT_CLIENTS = (process.env.YT_CLIENTS || 'web').trim();
+const YT_PREWAIT_MS = Math.max(0, Math.min(45000, parseInt(process.env.YT_PREWAIT_MS || '8000', 10) || 8000));
+const YT_FIRST_MP3_TIMEOUT_MS = Math.max(30000, Math.min(90000, parseInt(process.env.YT_TIMEOUT_MS || '60000', 10) || 60000));
+
 try { fs.mkdirSync(TMP_AUDIO_DIR, { recursive: true }); } catch (_) {}
 try { fs.mkdirSync(YTDLP_CACHE_DIR, { recursive: true }); } catch (_) {}
 try { fs.mkdirSync(WARP_DIR, { recursive: true }); } catch (_) {}
@@ -46,9 +50,13 @@ const SC_HEADERS = {
 };
 
 const streamCache = new Map();
+const ytFileCache = new Map();
 const frameCache = new Map();
 const ytSearchCache = new Map();
-const CACHE_TTL_MS = 15 * 60 * 1000;
+const activeOutPaths = new Set();
+
+const CACHE_TTL_MS = 20 * 60 * 1000;
+const YT_FILE_TTL_MS = 30 * 60 * 1000;
 const FRAME_TTL_MS = 30 * 60 * 1000;
 
 let lastPlayError = null;
@@ -63,9 +71,7 @@ let ytCookiePath = null;
 let ytDlpReadyPromise = null;
 let ytDlpInfo = null;
 let preferredProxyIdx = 0;
-let preferredUseCookie = null;
-
-let relayCache = { fetchedAt: 0, piped: [], invidious: [], lastGood: null };
+let activeYtJob = null;
 
 let warpInitPromise = null;
 let warpState = {
@@ -80,7 +86,7 @@ let warpState = {
 };
 
 function removeTmpFile(fp) {
-  if (!fp) return;
+  if (!fp || activeOutPaths.has(fp)) return;
   try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
 }
 
@@ -91,9 +97,15 @@ function pruneTmpFiles() {
         const fp = path.join(TMP_AUDIO_DIR, name);
         try { return { fp, mtime: fs.statSync(fp).mtimeMs }; } catch (_) { return null; }
       })
-      .filter(Boolean)
+      .filter((x) => x && !activeOutPaths.has(x.fp))
       .sort((a, b) => b.mtime - a.mtime);
-    for (const old of files.slice(3)) removeTmpFile(old.fp);
+
+    for (const old of files.slice(5)) {
+      removeTmpFile(old.fp);
+      for (const [vid, meta] of ytFileCache.entries()) {
+        if (meta.filePath === old.fp) ytFileCache.delete(vid);
+      }
+    }
   } catch (_) {}
 }
 
@@ -312,8 +324,7 @@ async function ensureWireproxyBinary() {
       const finalUrl = redir.request?.res?.responseUrl || '';
       const m = finalUrl.match(/\/tag\/([^/?#]+)/);
       if (m && m[1]) {
-        const tag = m[1];
-        candidateUrls.push(`https://github.com/windtf/wireproxy/releases/download/${tag}/wireproxy_linux_${arch}.tar.gz`);
+        candidateUrls.push(`https://github.com/windtf/wireproxy/releases/download/${m[1]}/wireproxy_linux_${arch}.tar.gz`);
       }
     } catch (e) {
       console.warn('[WARP] GitHub tag lookup failed:', e.message);
@@ -816,8 +827,24 @@ async function searchYouTubeMeta(keyword) {
   };
 }
 
+function getCachedYtFile(videoId) {
+  if (!videoId) return null;
+  const cached = ytFileCache.get(videoId);
+  if (!cached) return null;
+  if (Date.now() - cached.createdAt > YT_FILE_TTL_MS || !fs.existsSync(cached.filePath)) {
+    ytFileCache.delete(videoId);
+    return null;
+  }
+  try {
+    const st = fs.statSync(cached.filePath);
+    if (st.size > 16384) return { filePath: cached.filePath, fileSize: st.size };
+  } catch (_) {}
+  ytFileCache.delete(videoId);
+  return null;
+}
+
 /* ================================================================== */
-/*  Layer 1: YouTube via WARP / YT_PROXY (yt-dlp -> ffmpeg -> MP3)    */
+/*  Layer 1: YouTube Live-Streaming + Disk-Caching Job (v2.8)         */
 /* ================================================================== */
 
 function buildYtDlpArgs(info, videoUrl, proxyUrl, cookieFile, customClients) {
@@ -829,7 +856,7 @@ function buildYtDlpArgs(info, videoUrl, proxyUrl, cookieFile, customClients) {
     '--no-check-certificates',
     '--cache-dir', YTDLP_CACHE_DIR,
     '--socket-timeout', '15',
-    '-f', 'bestaudio[ext=m4a]/bestaudio[abr<=128]/bestaudio/best',
+    '-f', 'bestaudio[abr<=128][ext=m4a]/bestaudio[abr<=128]/bestaudio[ext=m4a]/bestaudio/best',
   ];
   if (info.supportsJsRuntime) {
     args.push('--js-runtimes', 'node');
@@ -847,8 +874,8 @@ function buildYtDlpArgs(info, videoUrl, proxyUrl, cookieFile, customClients) {
   return args;
 }
 
-function startYtDlpPipeToFile(id, videoId, proxyUrl, cookieFile, info, customClients = '', firstTimeoutMs = 35000) {
-  const outPath = path.join(TMP_AUDIO_DIR, `${id}.mp3`);
+function createYtLiveMp3Job(id, videoId, proxyUrl, cookieFile, info, customClients = DEFAULT_YT_CLIENTS, firstTimeoutMs = YT_FIRST_MP3_TIMEOUT_MS) {
+  const outPath = path.join(TMP_AUDIO_DIR, `yt_${videoId}_${id}.mp3`);
   const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
   const ytArgs = buildYtDlpArgs(info, videoUrl, proxyUrl, cookieFile, customClients);
   const ytCmd = info.usePython ? 'python3' : info.binPath;
@@ -856,67 +883,115 @@ function startYtDlpPipeToFile(id, videoId, proxyUrl, cookieFile, info, customCli
 
   const ffArgs = [
     '-hide_banner', '-loglevel', 'warning',
-    '-fflags', '+genpts', '-analyzeduration', '1500000', '-probesize', '524288',
+    '-fflags', '+genpts', '-analyzeduration', '500000', '-probesize', '131072',
     '-i', 'pipe:0',
     '-vn', '-sn', '-dn', '-threads', '1',
     '-c:a', 'libmp3lame', '-b:a', '96k', '-compression_level', '9', '-ar', '44100', '-ac', '2',
-    '-write_xing', '0', '-y', outPath,
+    '-write_xing', '0', '-f', 'mp3', 'pipe:1',
   ];
 
   const t0 = Date.now();
-  let aborted = false;
-  let ytBytes = 0;
-  let ytStderr = '';
-  let ffStderr = '';
-  let settledFirst = false;
+  activeOutPaths.add(outPath);
+  const fileStream = fs.createWriteStream(outPath);
+  fileStream.on('error', () => {});
 
   const yt = spawn(ytCmd, ytCmdArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
-  const ff = spawn(ffmpegPath, ffArgs, { stdio: ['pipe', 'ignore', 'pipe'] });
+  const ff = spawn(ffmpegPath, ffArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
   ff.stdin.on('error', () => {});
 
-  const abort = () => {
-    aborted = true;
-    if (!yt.killed) { try { yt.kill('SIGKILL'); } catch (_) {} }
-    if (!ff.killed) { try { ff.kill('SIGKILL'); } catch (_) {} }
-    removeTmpFile(outPath);
+  const job = {
+    id,
+    videoId,
+    proxyUrl,
+    cookieFile,
+    clients: customClients || 'default',
+    outPath,
+    startedAt: t0,
+    chunks: [],
+    totalMp3Bytes: 0,
+    ytRawBytes: 0,
+    listeners: new Set(),
+    aborted: false,
+    done: false,
+    ok: false,
+    error: null,
+    filePath: null,
+    fileSize: 0,
+    firstMp3Ms: null,
+    ytStderr: '',
+    ffStderr: '',
+    firstMp3Promise: null,
+    abort: null,
   };
 
+  let settledFirst = false;
   let resolveFirst;
-  const firstChunkPromise = new Promise((r) => { resolveFirst = r; });
+  job.firstMp3Promise = new Promise((r) => { resolveFirst = r; });
 
   const formatErrTail = (fallback) => {
-    const lines = ytStderr.trim().split('\n').map((l) => l.trim()).filter(Boolean);
+    const lines = job.ytStderr.trim().split('\n').map((l) => l.trim()).filter(Boolean);
     return lines.slice(-5).join(' | ') || fallback;
   };
 
-  const finishFirst = (ok, errMsg = '') => {
+  const settleFirst = (ok, errMsg = '') => {
     if (settledFirst) return;
     settledFirst = true;
     clearTimeout(firstTimer);
-    resolveFirst({ ok, errMsg, ytBytes, ms: Date.now() - t0, stderrTail: formatErrTail('') });
+    if (!ok) {
+      job.error = errMsg;
+      lastYtError = `[${maskProxy(proxyUrl)}, ${job.clients}] ${errMsg}`;
+    } else {
+      job.firstMp3Ms = Date.now() - t0;
+      lastYtError = null;
+    }
+    resolveFirst({ ok, error: errMsg || null, ms: Date.now() - t0, bytes: job.totalMp3Bytes });
+  };
+
+  const cleanupDisk = () => {
+    activeOutPaths.delete(outPath);
+    try { fileStream.destroy(); } catch (_) {}
+    removeTmpFile(outPath);
+  };
+
+  job.abort = (reason = 'aborted') => {
+    if (job.aborted || job.done) return;
+    job.aborted = true;
+    job.done = true;
+    job.ok = false;
+    job.error = reason;
+    clearTimeout(firstTimer);
+    if (!yt.killed) { try { yt.kill('SIGKILL'); } catch (_) {} }
+    if (!ff.killed) { try { ff.kill('SIGKILL'); } catch (_) {} }
+    if (activeYtJob === job) activeYtJob = null;
+    settleFirst(false, reason);
+    for (const l of job.listeners) {
+      try { l.onEnd(false); } catch (_) {}
+    }
+    job.listeners.clear();
+    job.chunks = null;
+    cleanupDisk();
   };
 
   const firstTimer = setTimeout(() => {
-    const msg = formatErrTail(`yt-dlp timeout (${Math.round(firstTimeoutMs / 1000)}s)`);
-    abort();
-    finishFirst(false, `TIMEOUT(${Math.round(firstTimeoutMs / 1000)}s): ${msg}`);
+    const msg = `TIMEOUT(${Math.round(firstTimeoutMs / 1000)}s): ${formatErrTail('no MP3 output')}`;
+    console.warn(`[YT-JOB] ${id} ${msg}`);
+    job.abort(msg);
   }, firstTimeoutMs);
 
   yt.stderr.on('data', (c) => {
-    ytStderr = (ytStderr + c.toString('utf8')).slice(-2500);
+    job.ytStderr = (job.ytStderr + c.toString('utf8')).slice(-2500);
   });
   ff.stderr.on('data', (c) => {
-    ffStderr = (ffStderr + c.toString('utf8')).slice(-1000);
+    job.ffStderr = (job.ffStderr + c.toString('utf8')).slice(-1200);
   });
 
   yt.stdout.on('data', (chunk) => {
-    if (aborted) return;
-    ytBytes += chunk.length;
-    if (ytBytes >= 4096) finishFirst(true);
+    if (job.aborted) return;
+    job.ytRawBytes += chunk.length;
     if (!ff.stdin.destroyed && !ff.stdin.writableEnded) {
       if (!ff.stdin.write(chunk)) {
         yt.stdout.pause();
-        ff.stdin.once('drain', () => { if (!aborted) yt.stdout.resume(); });
+        ff.stdin.once('drain', () => { if (!job.aborted) yt.stdout.resume(); });
       }
     }
   });
@@ -926,291 +1001,102 @@ function startYtDlpPipeToFile(id, videoId, proxyUrl, cookieFile, info, customCli
   });
 
   yt.on('error', (err) => {
-    abort();
-    finishFirst(false, `yt-dlp spawn error: ${err.message}`);
+    job.abort(`yt-dlp spawn error: ${err.message}`);
   });
 
   yt.on('close', (code) => {
-    if (!settledFirst && ytBytes < 4096) {
-      const msg = formatErrTail(`yt-dlp exit=${code} bytes=${ytBytes}`);
-      abort();
-      finishFirst(false, msg);
+    if (!job.aborted && job.ytRawBytes < 2048) {
+      const msg = formatErrTail(`yt-dlp exit=${code} rawBytes=${job.ytRawBytes}`);
+      console.warn(`[YT-JOB] ${id} failed before audio: ${msg}`);
+      job.abort(msg);
     }
   });
 
-  const donePromise = new Promise((resolve) => {
-    ff.on('error', (err) => {
-      console.error(`[YT-PREP] ${id} ffmpeg error:`, err.message);
-      removeTmpFile(outPath);
-      resolve({ ok: false, filePath: null, fileSize: 0 });
-    });
-    ff.on('close', (code) => {
-      if (aborted) {
-        removeTmpFile(outPath);
-        return resolve({ ok: false, filePath: null, fileSize: 0 });
-      }
-      try {
-        const st = fs.statSync(outPath);
-        if (code === 0 && st.size > 16384) {
+  ff.stdout.on('data', (chunk) => {
+    if (job.aborted) return;
+    job.totalMp3Bytes += chunk.length;
+    if (job.chunks) job.chunks.push(chunk);
+    if (!fileStream.destroyed && !fileStream.writableEnded) {
+      fileStream.write(chunk);
+    }
+    if (!settledFirst && job.totalMp3Bytes >= 2048) {
+      console.log(`[YT-JOB] ${id} first MP3 ready in ${Date.now() - t0}ms via ${maskProxy(proxyUrl)} (${job.clients})`);
+      settleFirst(true);
+    }
+    for (const l of job.listeners) {
+      try { l.onChunk(chunk); } catch (_) {}
+    }
+  });
+
+  ff.on('error', (err) => {
+    job.abort(`ffmpeg spawn error: ${err.message}`);
+  });
+
+  ff.on('close', (code) => {
+    if (job.aborted) return;
+    clearTimeout(firstTimer);
+    if (activeYtJob === job) activeYtJob = null;
+
+    const finalize = () => {
+      activeOutPaths.delete(outPath);
+      const ok = code === 0 && job.totalMp3Bytes > 16384 && fs.existsSync(outPath);
+      job.done = true;
+      job.ok = ok;
+      if (ok) {
+        try {
+          const st = fs.statSync(outPath);
+          job.filePath = outPath;
+          job.fileSize = st.size;
+          ytFileCache.set(videoId, { filePath: outPath, fileSize: st.size, createdAt: Date.now() });
           pruneTmpFiles();
-          console.log(`[YT-PREP] ${id} ready (${st.size} bytes in ${Date.now() - t0}ms via ${maskProxy(proxyUrl)})`);
-          return resolve({ ok: true, filePath: outPath, fileSize: st.size });
+          console.log(`[YT-JOB] ${id} finished & cached (${st.size} bytes in ${Date.now() - t0}ms)`);
+        } catch (_) {
+          job.ok = false;
         }
-      } catch (_) {}
-      console.warn(`[YT-PREP] ${id} failed code=${code} ff=${ffStderr.slice(-200)} yt=${ytStderr.slice(-200)}`);
-      removeTmpFile(outPath);
-      resolve({ ok: false, filePath: null, fileSize: 0 });
-    });
+      } else {
+        const msg = formatErrTail(`ffmpeg exit=${code} mp3Bytes=${job.totalMp3Bytes} ff=${job.ffStderr.slice(-200)}`);
+        console.warn(`[YT-JOB] ${id} incomplete: ${msg}`);
+        removeTmpFile(outPath);
+        settleFirst(false, msg);
+      }
+
+      if (!settledFirst) settleFirst(job.ok, job.error || 'empty stream');
+      for (const l of job.listeners) {
+        try { l.onEnd(job.ok); } catch (_) {}
+      }
+      job.listeners.clear();
+      job.chunks = null;
+    };
+
+    if (!fileStream.destroyed && !fileStream.writableEnded) {
+      fileStream.once('finish', finalize);
+      fileStream.end();
+    } else {
+      finalize();
+    }
   });
 
-  return { firstChunkPromise, donePromise, abort, outPath };
+  return job;
 }
 
-async function tryYouTubeViaProxy(ytMeta, options = {}) {
-  const proxies = options.forceWarp ? ['__WARP__'] : parseProxyList();
-  if (proxies.length === 0) return { entry: null, reason: 'No proxy/WARP enabled', attempts: [] };
-  if (!ffmpegPath || !fs.existsSync(ffmpegPath)) return { entry: null, reason: 'ffmpeg missing', attempts: [] };
+async function resolveProxyForYt(forceWarp = false) {
+  const proxies = forceWarp ? ['__WARP__'] : parseProxyList();
+  if (proxies.length === 0) return { proxy: null, error: 'No proxy or WARP configured' };
 
-  const info = await ensureYtDlp();
-  if (!info) return { entry: null, reason: lastYtError || 'yt-dlp unavailable', attempts: [] };
-
-  const cookieFile = getYtCookieFile();
-  const customClients = (options.clients || '').trim();
-  const firstTimeoutMs = options.timeoutMs || 35000;
-  const attempts = [];
-  let lastErr = '';
-  const maxTry = Math.min(proxies.length, 3);
-
-  let cookieModes;
-  if (options.cookieMode === 'none') {
-    cookieModes = [null];
-  } else if (options.cookieMode === 'only') {
-    if (!cookieFile) return { entry: null, reason: 'YT_COOKIES not configured', attempts };
-    cookieModes = [cookieFile];
-  } else if (cookieFile) {
-    cookieModes = preferredUseCookie === true ? [cookieFile, null] : [null, cookieFile];
-  } else {
-    cookieModes = [null];
-  }
-
-  for (let offset = 0; offset < maxTry; offset++) {
-    const idx = (preferredProxyIdx + offset) % proxies.length;
-    let proxy = proxies[idx];
-
-    if (proxy === '__WARP__') {
-      const warpOk = await ensureWarp(false);
-      if (!warpOk) {
-        const msg = warpState.lastError || 'Cloudflare WARP unavailable';
-        attempts.push({ proxy: 'cloudflare_warp', used_cookie: false, clients: customClients || 'default', ok: false, ms: 0, bytes: 0, error: msg });
-        lastErr = `[cloudflare_warp] ${msg}`;
-        lastYtError = lastErr;
-        continue;
-      }
-      proxy = WARP_SOCKS_URL;
+  const idx = preferredProxyIdx % proxies.length;
+  let proxy = proxies[idx];
+  if (proxy === '__WARP__') {
+    const warpOk = await ensureWarp(false);
+    if (!warpOk) {
+      return { proxy: null, error: warpState.lastError || 'Cloudflare WARP unavailable' };
     }
-
-    for (const cFile of cookieModes) {
-      const tempId = crypto.randomBytes(8).toString('hex');
-      const job = startYtDlpPipeToFile(tempId, ytMeta.videoId, proxy, cFile, info, customClients, firstTimeoutMs);
-      const first = await job.firstChunkPromise;
-
-      attempts.push({
-        proxy: maskProxy(proxy),
-        used_cookie: Boolean(cFile),
-        clients: customClients || 'default',
-        ok: first.ok,
-        ms: first.ms,
-        bytes: first.ytBytes,
-        error: first.ok ? null : first.errMsg,
-      });
-
-      if (first.ok) {
-        preferredProxyIdx = idx;
-        preferredUseCookie = Boolean(cFile);
-        lastYtError = null;
-        console.log(`[YT] OK (${maskProxy(proxy)}, cookie=${Boolean(cFile)}) first audio in ${first.ms}ms`);
-        return {
-          id: tempId,
-          attempts,
-          entry: {
-            mode: 'ytdlp_pipe',
-            videoId: ytMeta.videoId,
-            proxyUrl: proxy,
-            cookieFile: cFile,
-            customClients,
-            duration: ytMeta.duration,
-            prepAbort: job.abort,
-            prepPromise: job.donePromise.then((res) => {
-              const cached = streamCache.get(tempId);
-              if (cached && res.ok) {
-                cached.filePath = res.filePath;
-                cached.fileSize = res.fileSize;
-              }
-              return res.ok;
-            }),
-          },
-          reason: '',
-        };
-      }
-
-      lastErr = `[${maskProxy(proxy)}, cookie=${Boolean(cFile)}] ${first.errMsg}`;
-      lastYtError = lastErr;
-      console.warn(`[YT] Failed: ${lastErr}`);
-      if (/407|refused|Unable to connect|ProxyError/i.test(first.errMsg)) break;
-    }
+    proxy = WARP_SOCKS_URL;
   }
-
-  return { entry: null, reason: lastErr || 'All proxy attempts failed', attempts };
+  return { proxy, error: null };
 }
 
 /* ================================================================== */
-/*  Layer 2: Public YouTube Relays (Piped / Invidious API)            */
-/* ================================================================== */
-
-async function getPublicRelayLists() {
-  const now = Date.now();
-  if (now - relayCache.fetchedAt < 20 * 60 * 1000 && (relayCache.piped.length > 0 || relayCache.invidious.length > 0)) {
-    return relayCache;
-  }
-
-  const [invRes, pipedRes] = await Promise.all([
-    axios.get('https://api.invidious.io/instances.json?sort_by=health', { timeout: 4500 }).catch(() => null),
-    axios.get('https://piped-instances.kavin.rocks/', { timeout: 4500 }).catch(() => null),
-  ]);
-
-  const invidious = [];
-  if (Array.isArray(invRes?.data)) {
-    for (const item of invRes.data) {
-      const meta = item?.[1];
-      if (meta && meta.type === 'https' && meta.api === true && meta.uri) {
-        invidious.push(String(meta.uri).replace(/\/+$/, ''));
-        if (invidious.length >= 6) break;
-      }
-    }
-  }
-  if (invidious.length === 0) {
-    invidious.push('https://inv.nadeko.net', 'https://yewtu.be', 'https://inv.thepixora.com');
-  }
-
-  const piped = [];
-  if (Array.isArray(pipedRes?.data)) {
-    const sorted = [...pipedRes.data]
-      .filter((x) => x && typeof x.api_url === 'string' && x.api_url.startsWith('https://'))
-      .sort((a, b) => (b.uptime_24h || 0) - (a.uptime_24h || 0));
-    for (const x of sorted.slice(0, 6)) {
-      piped.push(x.api_url.replace(/\/+$/, ''));
-    }
-  }
-  if (piped.length === 0) {
-    piped.push('https://pipedapi.kavin.rocks', 'https://api.piped.yt');
-  }
-
-  relayCache = { fetchedAt: now, piped, invidious, lastGood: relayCache.lastGood };
-  return relayCache;
-}
-
-async function verifyAudioUrl(url, referer) {
-  const resp = await axios.get(url, {
-    responseType: 'arraybuffer',
-    maxRedirects: 5,
-    timeout: 4500,
-    headers: {
-      'User-Agent': SC_HEADERS['User-Agent'],
-      Range: 'bytes=0-2047',
-      ...(referer ? { Referer: referer } : {}),
-    },
-    validateStatus: (s) => s === 200 || s === 206,
-  });
-  const ct = String(resp.headers['content-type'] || '').toLowerCase();
-  if (ct.includes('text/html') || ct.includes('application/json')) {
-    throw new Error(`Invalid content-type: ${ct}`);
-  }
-  if (!resp.data || resp.data.byteLength < 256) {
-    throw new Error('Empty audio probe');
-  }
-  return true;
-}
-
-async function trySingleRelay(relay, videoId) {
-  if (relay.type === 'piped') {
-    const r = await axios.get(`${relay.base}/streams/${encodeURIComponent(videoId)}`, {
-      timeout: 4500,
-      headers: { 'User-Agent': SC_HEADERS['User-Agent'] },
-    });
-    const streams = (r.data?.audioStreams || []).filter((s) => s && s.url && !s.videoOnly);
-    if (streams.length === 0) throw new Error('No Piped audioStreams');
-    streams.sort((a, b) => {
-      const aMp4 = String(a.mimeType || '').includes('mp4') ? 0 : 1;
-      const bMp4 = String(b.mimeType || '').includes('mp4') ? 0 : 1;
-      if (aMp4 !== bMp4) return aMp4 - bMp4;
-      return Math.abs((a.bitrate || 128000) - 128000) - Math.abs((b.bitrate || 128000) - 128000);
-    });
-    const picked = streams[0];
-    await verifyAudioUrl(picked.url, `${relay.base}/`);
-    return { url: picked.url, source: 'youtube_piped', relay: relay.base, referer: `${relay.base}/` };
-  }
-
-  const r = await axios.get(`${relay.base}/api/v1/videos/${encodeURIComponent(videoId)}?fields=adaptiveFormats`, {
-    timeout: 4500,
-    headers: { 'User-Agent': SC_HEADERS['User-Agent'] },
-  });
-  const fmts = (r.data?.adaptiveFormats || []).filter((f) => String(f?.type || '').startsWith('audio/'));
-  if (fmts.length === 0) throw new Error('No Invidious audio formats');
-  const picked =
-    fmts.find((f) => String(f.itag) === '140') ||
-    fmts.find((f) => String(f.type).includes('mp4')) ||
-    fmts[0];
-  const proxiedUrl = `${relay.base}/latest_version?id=${encodeURIComponent(videoId)}&itag=${encodeURIComponent(picked.itag)}&local=true`;
-  await verifyAudioUrl(proxiedUrl, `${relay.base}/`);
-  return { url: proxiedUrl, source: 'youtube_invidious', relay: relay.base, referer: `${relay.base}/` };
-}
-
-async function tryPublicYouTubeRelays(ytMeta) {
-  if (process.env.DISABLE_YT_RELAY === '1') return { track: null, reason: 'Relay disabled' };
-  const lists = await getPublicRelayLists();
-  const candidates = [];
-  if (lists.lastGood) candidates.push(lists.lastGood);
-  const maxLen = Math.max(lists.invidious.length, lists.piped.length);
-  for (let i = 0; i < maxLen; i++) {
-    if (lists.invidious[i]) candidates.push({ type: 'invidious', base: lists.invidious[i] });
-    if (lists.piped[i]) candidates.push({ type: 'piped', base: lists.piped[i] });
-  }
-
-  const seen = new Set();
-  const unique = candidates.filter((c) => {
-    const k = `${c.type}:${c.base}`;
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  }).slice(0, 4);
-
-  const errors = [];
-  for (const relay of unique) {
-    try {
-      const hit = await trySingleRelay(relay, ytMeta.videoId);
-      relayCache.lastGood = relay;
-      console.log(`[YT-RELAY] OK via ${relay.type} (${relay.base})`);
-      return {
-        track: {
-          url: hit.url,
-          mode: 'ffmpeg_mp3',
-          isHls: false,
-          duration: ytMeta.duration,
-          referer: hit.referer,
-          source: hit.source,
-          relay: hit.relay,
-        },
-        reason: '',
-      };
-    } catch (e) {
-      errors.push(`${relay.base}: ${e.message}`);
-    }
-  }
-  return { track: null, reason: errors.slice(0, 2).join(' | ') || 'No working public relay' };
-}
-
-/* ================================================================== */
-/*  Layer 3: SoundCloud Fallback (uu tien ban goc)                    */
+/*  Layer 2: SoundCloud Fallback (uu tien ban goc)                    */
 /* ================================================================== */
 
 async function getSoundCloudClientId(forceRefresh = false) {
@@ -1379,7 +1265,7 @@ function isAllowedArtworkUrl(rawUrl) {
 }
 
 /* ================================================================== */
-/*  HLS + Stream Pipe Helpers + Pre-encode MP3 (Content-Length)       */
+/*  HLS + Stream Pipe Helpers + Pre-encode MP3 (SoundCloud)           */
 /* ================================================================== */
 
 async function writeToStdin(stream, buf) {
@@ -1480,16 +1366,17 @@ async function feedHlsToFfmpeg(playlistUrl, ff, referer, state) {
 }
 
 function startPrepareMp3(id, entry) {
-  if (!entry || entry.mode === 'direct_mp3' || entry.mode === 'ytdlp_pipe' || entry.prepPromise) return;
+  if (!entry || entry.mode !== 'ffmpeg_mp3' || entry.prepPromise) return;
   if (!ffmpegPath || !fs.existsSync(ffmpegPath) || (entry.duration || 0) > 480) return;
 
-  const outPath = path.join(TMP_AUDIO_DIR, `${id}.mp3`);
+  const outPath = path.join(TMP_AUDIO_DIR, `sc_${id}.mp3`);
   const state = { aborted: false, ac: new AbortController() };
   let stderrBuf = '';
+  activeOutPaths.add(outPath);
 
   const args = [
     '-hide_banner', '-loglevel', 'warning',
-    '-fflags', '+genpts', '-analyzeduration', '1500000', '-probesize', '524288',
+    '-fflags', '+genpts', '-analyzeduration', '1000000', '-probesize', '262144',
     '-i', 'pipe:0',
     '-vn', '-sn', '-dn', '-threads', '1',
     '-c:a', 'libmp3lame', '-b:a', '96k', '-compression_level', '9', '-ar', '44100', '-ac', '2',
@@ -1504,6 +1391,7 @@ function startPrepareMp3(id, entry) {
     state.aborted = true;
     try { state.ac.abort(); } catch (_) {}
     if (!ff.killed) { try { ff.kill('SIGKILL'); } catch (_) {} }
+    activeOutPaths.delete(outPath);
     removeTmpFile(outPath);
   };
 
@@ -1511,10 +1399,12 @@ function startPrepareMp3(id, entry) {
   entry.prepPromise = new Promise((resolve) => {
     ff.on('error', (err) => {
       console.error(`[PREP] ${id} spawn error:`, err.message);
+      activeOutPaths.delete(outPath);
       removeTmpFile(outPath);
       resolve(false);
     });
     ff.on('close', (code) => {
+      activeOutPaths.delete(outPath);
       if (state.aborted) { removeTmpFile(outPath); return resolve(false); }
       try {
         const st = fs.statSync(outPath);
@@ -1557,7 +1447,7 @@ function saveStreamEntry(entry, customId = null) {
   for (const [k, v] of streamCache.entries()) {
     if (now - v.createdAt > CACHE_TTL_MS) {
       if (v.prepAbort) v.prepAbort();
-      removeTmpFile(v.filePath);
+      if (v.job && !v.job.done) v.job.abort('expired');
       streamCache.delete(k);
     }
   }
@@ -1566,22 +1456,168 @@ function saveStreamEntry(entry, customId = null) {
     const oldest = streamCache.get(oldestKey);
     if (oldest) {
       if (oldest.prepAbort) oldest.prepAbort();
-      removeTmpFile(oldest.filePath);
+      if (oldest.job && !oldest.job.done) oldest.job.abort('evicted');
     }
     streamCache.delete(oldestKey);
   }
   const id = customId || crypto.randomBytes(8).toString('hex');
   const stored = { ...entry, createdAt: now };
   streamCache.set(id, stored);
-  startPrepareMp3(id, stored);
+  if (stored.mode === 'ffmpeg_mp3') startPrepareMp3(id, stored);
   return id;
+}
+
+function serveFileWithLength(res, filePath, label) {
+  const st = fs.statSync(filePath);
+  res.setHeader('Content-Type', 'audio/mpeg');
+  res.setHeader('Content-Length', String(st.size));
+  res.setHeader('Accept-Ranges', 'none');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'close');
+  const rs = fs.createReadStream(filePath);
+  res.on('close', () => { if (!rs.destroyed) rs.destroy(); });
+  rs.on('error', () => { if (!res.writableEnded) res.end(); });
+  console.log(`[PLAY] ${label} serving cached MP3 (${st.size} bytes)`);
+  rs.pipe(res);
+}
+
+async function streamTrackLive(id, track, res) {
+  if (track.mode === 'direct_mp3') {
+    const upstream = await axios({
+      method: 'GET', url: track.url, responseType: 'stream', maxRedirects: 5, timeout: 15000,
+      headers: { 'User-Agent': SC_HEADERS['User-Agent'], Referer: track.referer || 'https://soundcloud.com/' },
+    });
+    res.setHeader('Content-Type', upstream.headers['content-type'] || 'audio/mpeg');
+    if (upstream.headers['content-length']) res.setHeader('Content-Length', upstream.headers['content-length']);
+    res.setHeader('Connection', 'close');
+    upstream.data.on('error', () => { if (!res.writableEnded) res.end(); });
+    res.on('close', () => { if (!res.writableEnded) upstream.data.destroy(); });
+    upstream.data.pipe(res);
+    return;
+  }
+
+  if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
+    return res.status(500).type('text/plain; charset=utf-8').send(`ffmpeg-static missing: ${ffmpegPath}`);
+  }
+
+  const args = [
+    '-hide_banner', '-loglevel', 'warning',
+    '-fflags', '+genpts', '-analyzeduration', '1000000', '-probesize', '262144',
+    '-i', 'pipe:0',
+    '-vn', '-sn', '-dn', '-threads', '1',
+    '-c:a', 'libmp3lame', '-b:a', '96k', '-compression_level', '9', '-ar', '44100', '-ac', '2',
+    '-write_xing', '0', '-f', 'mp3', 'pipe:1',
+  ];
+
+  const state = { aborted: false, finished: false, ac: new AbortController() };
+  const ff = spawn(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  ff.stdin.on('error', () => {});
+  let started = false;
+  let bytesSent = 0;
+  let stderrBuf = '';
+
+  const cleanup = () => {
+    try { state.ac.abort(); } catch (_) {}
+    if (!ff.killed) { try { ff.kill('SIGKILL'); } catch (_) {} }
+  };
+
+  const sendFail = (status, msg) => {
+    lastPlayError = { time: new Date().toISOString(), status, mode: track.mode, msg };
+    console.error('play failed:', lastPlayError);
+    if (!state.finished && !res.headersSent) {
+      state.finished = true;
+      res.status(status).type('text/plain; charset=utf-8').send(msg);
+    }
+  };
+
+  const startTimer = setTimeout(() => {
+    if (!started && !state.finished) {
+      cleanup();
+      sendFail(504, `ffmpeg timeout after 25s.\nstderr:\n${stderrBuf || '(empty)'}`);
+    }
+  }, 25000);
+
+  ff.stderr.on('data', (chunk) => {
+    stderrBuf = (stderrBuf + chunk.toString('utf8')).slice(-2000);
+  });
+
+  ff.stdout.on('data', (chunk) => {
+    if (state.finished) return;
+    if (!started) {
+      started = true;
+      clearTimeout(startTimer);
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Accept-Ranges', 'none');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.setHeader('Connection', 'close');
+      res.flushHeaders();
+    }
+    bytesSent += chunk.length;
+    if (!res.write(chunk)) {
+      ff.stdout.pause();
+      res.once('drain', () => { if (!state.finished) ff.stdout.resume(); });
+    }
+  });
+
+  ff.on('error', (err) => {
+    clearTimeout(startTimer);
+    cleanup();
+    sendFail(500, `ffmpeg spawn error: ${err.message}`);
+  });
+
+  ff.on('close', (code, signal) => {
+    clearTimeout(startTimer);
+    try { state.ac.abort(); } catch (_) {}
+    console.log(`[PLAY] ${id} live closed code=${code} bytes=${bytesSent} aborted=${state.aborted}`);
+    if (!started) {
+      sendFail(502, `ffmpeg exited code=${code} signal=${signal}\n${stderrBuf}`);
+    } else if (!state.finished) {
+      state.finished = true;
+      if (!res.writableEnded) res.end();
+    }
+  });
+
+  res.on('close', () => {
+    clearTimeout(startTimer);
+    if (!res.writableEnded) {
+      state.aborted = true;
+      state.finished = true;
+      cleanup();
+    }
+  });
+
+  if (track.isHls || /\.m3u8/i.test(track.url)) {
+    feedHlsToFfmpeg(track.url, ff, track.referer, state).catch((err) => {
+      if (state.aborted || state.finished) return;
+      clearTimeout(startTimer);
+      cleanup();
+      sendFail(502, `HLS feed error: ${err.message}`);
+      if (res.headersSent && !res.writableEnded) res.end();
+    });
+  } else {
+    axios({
+      method: 'GET', url: track.url, responseType: 'stream', maxRedirects: 5, timeout: 20000,
+      headers: { 'User-Agent': SC_HEADERS['User-Agent'], Referer: track.referer || 'https://soundcloud.com/' },
+      signal: state.ac.signal,
+    }).then((upstream) => {
+      upstream.data.on('error', () => { if (!ff.stdin.destroyed) ff.stdin.end(); });
+      upstream.data.pipe(ff.stdin);
+    }).catch((err) => {
+      if (state.aborted || state.finished) return;
+      clearTimeout(startTimer);
+      cleanup();
+      sendFail(502, `Upstream feed error: ${err.message}`);
+      if (res.headersSent && !res.writableEnded) res.end();
+    });
+  }
 }
 
 /* ================================================================== */
 /*  HTTP Routes                                                       */
 /* ================================================================== */
 
-app.get('/', (req, res) => res.status(200).send('Xiaozhi YouTube WARP Proxy v2.7 OK'));
+app.get('/', (req, res) => res.status(200).send('Xiaozhi YouTube WARP Proxy v2.8 OK'));
 app.get('/health', (req, res) => res.status(200).send('OK'));
 
 app.get('/debug_warp', async (req, res) => {
@@ -1589,7 +1625,7 @@ app.get('/debug_warp', async (req, res) => {
   const t0 = Date.now();
   const ok = await ensureWarp(forceRestart);
   return res.json({
-    version: '2.7',
+    version: '2.8',
     ok,
     ms: Date.now() - t0,
     disabled_by_env: process.env.DISABLE_WARP === '1',
@@ -1599,7 +1635,6 @@ app.get('/debug_warp', async (req, res) => {
     trace: warpState.trace,
     last_error: warpState.lastError,
     attempts: warpState.attempts,
-    wireproxy_log_tail: warpState.stderrTail,
     effective_yt_proxy: parseProxyList().map(maskProxy),
   });
 });
@@ -1608,11 +1643,15 @@ app.get('/debug_error', (req, res) => {
   let cacheFiles = 0;
   try { cacheFiles = fs.readdirSync(YTDLP_CACHE_DIR).length; } catch (_) {}
   res.json({
-    version: '2.7',
+    version: '2.8',
     ffmpeg_path: ffmpegPath || null,
     yt_dlp_ready: Boolean(ytDlpInfo && fs.existsSync(ytDlpInfo.binPath)),
     yt_dlp_mode: ytDlpInfo ? (ytDlpInfo.usePython ? `python3_${ytDlpInfo.pythonVer}` : 'standalone_bin') : 'not_ready',
     yt_dlp_cache_entries: cacheFiles,
+    yt_clients: DEFAULT_YT_CLIENTS,
+    yt_prewait_ms: YT_PREWAIT_MS,
+    yt_timeout_ms: YT_FIRST_MP3_TIMEOUT_MS,
+    yt_cached_songs: ytFileCache.size,
     warp_ready: warpState.ready,
     warp_endpoint: warpState.endpoint,
     warp_ip: warpState.trace?.ip || null,
@@ -1621,8 +1660,6 @@ app.get('/debug_error', (req, res) => {
     yt_proxies: parseProxyList().map(maskProxy),
     has_yt_cookies: Boolean(getYtCookieFile()),
     yt_cookie_count: ytCookieCount,
-    preferred_use_cookie: preferredUseCookie,
-    last_good_relay: relayCache.lastGood || null,
     stream_cache: streamCache.size,
     frame_cache: frameCache.size,
     last_yt_error: lastYtError,
@@ -1632,63 +1669,37 @@ app.get('/debug_error', (req, res) => {
 
 app.get('/debug_yt', async (req, res) => {
   const videoId = (req.query.id || 'Llw9Q6akRo4').trim();
-  const clients = (req.query.clients || '').trim();
+  const clients = (req.query.clients || DEFAULT_YT_CLIENTS).trim();
   const cookieParam = req.query.cookie;
-  const cookieMode = cookieParam === '0' ? 'none' : cookieParam === '1' ? 'only' : 'auto';
   const forceWarp = req.query.mode === 'warp';
-  const timeoutSec = Math.max(15, Math.min(90, parseInt(req.query.timeout || '45', 10) || 45));
+  const timeoutSec = Math.max(15, Math.min(90, parseInt(req.query.timeout || '60', 10) || 60));
 
-  const proxies = forceWarp ? ['__WARP__'] : parseProxyList();
-  const report = {
-    version: '2.7',
+  const info = await ensureYtDlp();
+  if (!info) return res.json({ version: '2.8', ok: false, error: lastYtError || 'yt-dlp unavailable' });
+
+  const resolved = await resolveProxyForYt(forceWarp);
+  if (resolved.error) {
+    return res.json({ version: '2.8', ok: false, video_id: videoId, error: resolved.error });
+  }
+
+  const cookieFile = cookieParam === '0' ? null : getYtCookieFile();
+  const tempId = crypto.randomBytes(6).toString('hex');
+  const job = createYtLiveMp3Job(tempId, videoId, resolved.proxy, cookieFile, info, clients, timeoutSec * 1000);
+  const first = await job.firstMp3Promise;
+  if (!job.done) job.abort('debug_test_done');
+
+  return res.json({
+    version: '2.8',
     video_id: videoId,
-    targets: proxies.map(maskProxy),
-    warp_ready: warpState.ready,
+    ok: first.ok,
+    proxy: maskProxy(resolved.proxy),
     warp_ip: warpState.trace?.ip || null,
-    timeout_sec: timeoutSec,
-    proxy_test: null,
-    relay_test: null,
-  };
-
-  if (proxies.length > 0) {
-    const t0 = Date.now();
-    const resProxy = await tryYouTubeViaProxy(
-      { videoId, duration: 270 },
-      { clients, cookieMode, forceWarp, timeoutMs: timeoutSec * 1000 }
-    );
-    report.warp_ready = warpState.ready;
-    report.warp_ip = warpState.trace?.ip || null;
-    if (resProxy.entry) {
-      if (resProxy.entry.prepAbort) resProxy.entry.prepAbort();
-      report.proxy_test = {
-        ok: true,
-        proxy: maskProxy(resProxy.entry.proxyUrl),
-        used_cookie: Boolean(resProxy.entry.cookieFile),
-        clients: clients || 'default',
-        ms: Date.now() - t0,
-        attempts: resProxy.attempts,
-      };
-    } else {
-      report.proxy_test = {
-        ok: false,
-        error: resProxy.reason,
-        ms: Date.now() - t0,
-        attempts: resProxy.attempts,
-      };
-    }
-  } else {
-    report.proxy_test = { ok: false, skipped: 'No proxy or WARP configured' };
-  }
-
-  if (req.query.relay === '1') {
-    const t1 = Date.now();
-    const resRelay = await tryPublicYouTubeRelays({ videoId, duration: 270 });
-    report.relay_test = resRelay.track
-      ? { ok: true, source: resRelay.track.source, relay: resRelay.track.relay, ms: Date.now() - t1 }
-      : { ok: false, error: resRelay.reason, ms: Date.now() - t1 };
-  }
-
-  return res.json(report);
+    used_cookie: Boolean(cookieFile),
+    clients,
+    ms: first.ms,
+    mp3_bytes: first.bytes,
+    error: first.error,
+  });
 });
 
 app.get('/frame', async (req, res) => {
@@ -1791,40 +1802,86 @@ app.get('/stream_pcm', async (req, res) => {
   let ytReason = '';
 
   if (ytMeta && ytMeta.videoId) {
-    if (parseProxyList().length > 0) {
-      const viaProxy = await tryYouTubeViaProxy(ytMeta, { timeoutMs: 35000 });
-      if (viaProxy.entry) {
-        const id = saveStreamEntry(viaProxy.entry, viaProxy.id);
-        return res.json({
-          title: ytMeta.title,
-          artist: ytMeta.artist,
-          audio_url: `/play/${id}.mp3`,
-          lyric_url: zingLyricId ? `/lyric?id=${encodeURIComponent(zingLyricId)}` : '',
-          duration: ytMeta.duration,
-          source: viaProxy.entry.proxyUrl === WARP_SOCKS_URL ? 'youtube_warp' : 'youtube',
-          ...buildMediaFields(''),
-        });
-      }
-      ytReason = viaProxy.reason;
-    }
-
-    const viaRelay = await tryPublicYouTubeRelays(ytMeta);
-    if (viaRelay.track) {
-      const id = saveStreamEntry(viaRelay.track);
+    // 1. Kiem tra cache MP3 YouTube da nen san (phat tuc thi < 1s)
+    const cachedFile = getCachedYtFile(ytMeta.videoId);
+    if (cachedFile) {
+      const id = saveStreamEntry({
+        mode: 'cached_file',
+        filePath: cachedFile.filePath,
+        fileSize: cachedFile.fileSize,
+        keyword,
+      });
       return res.json({
         title: ytMeta.title,
         artist: ytMeta.artist,
         audio_url: `/play/${id}.mp3`,
         lyric_url: zingLyricId ? `/lyric?id=${encodeURIComponent(zingLyricId)}` : '',
         duration: ytMeta.duration,
-        source: viaRelay.track.source,
-        yt_proxy_reason: ytReason || undefined,
+        source: 'youtube_warp_cached',
         ...buildMediaFields(''),
       });
     }
-    ytReason = ytReason ? `${ytReason} || ${viaRelay.reason}` : viaRelay.reason;
+
+    // 2. Khoi dong yt-dlp + ffmpeg chay nen qua Cloudflare WARP (clients=web + cookie)
+    const info = await ensureYtDlp();
+    const resolved = info ? await resolveProxyForYt(false) : { proxy: null, error: 'yt-dlp unavailable' };
+
+    if (info && !resolved.error && ffmpegPath && fs.existsSync(ffmpegPath)) {
+      // Dung tien trinh YouTube cu (neu van dang chay) de danh toan bo CPU 0.1 cho bai moi
+      if (activeYtJob && !activeYtJob.done && activeYtJob.videoId !== ytMeta.videoId) {
+        console.log(`[YT-JOB] Aborting previous job ${activeYtJob.id} for new song`);
+        activeYtJob.abort('superseded_by_new_song');
+      }
+
+      const id = crypto.randomBytes(8).toString('hex');
+      const cookieFile = getYtCookieFile();
+      const job =
+        activeYtJob && !activeYtJob.done && activeYtJob.videoId === ytMeta.videoId
+          ? activeYtJob
+          : createYtLiveMp3Job(id, ytMeta.videoId, resolved.proxy, cookieFile, info, DEFAULT_YT_CLIENTS, YT_FIRST_MP3_TIMEOUT_MS);
+
+      activeYtJob = job;
+
+      // Cho ngan (mac dinh 8s) de bat loi som; neu van dang giai ma JS thi tra JSON som cho ESP32 tai 4 anh MV song song
+      const preWait = req.query.wait !== undefined
+        ? Math.max(0, Math.min(45000, parseInt(req.query.wait, 10) || 0))
+        : YT_PREWAIT_MS;
+
+      const early = preWait > 0
+        ? await Promise.race([
+            job.firstMp3Promise.then((r) => ({ done: true, ...r })),
+            new Promise((r) => setTimeout(() => r({ done: false }), preWait)),
+          ])
+        : { done: false };
+
+      if (!early.done || early.ok) {
+        saveStreamEntry({
+          mode: 'ytdlp_live',
+          job,
+          keyword,
+          videoId: ytMeta.videoId,
+          duration: ytMeta.duration,
+        }, id);
+
+        return res.json({
+          title: ytMeta.title,
+          artist: ytMeta.artist,
+          audio_url: `/play/${id}.mp3`,
+          lyric_url: zingLyricId ? `/lyric?id=${encodeURIComponent(zingLyricId)}` : '',
+          duration: ytMeta.duration,
+          source: resolved.proxy === WARP_SOCKS_URL ? 'youtube_warp' : 'youtube',
+          ready: Boolean(early.done && early.ok),
+          ...buildMediaFields(''),
+        });
+      }
+
+      ytReason = early.error || 'yt-dlp early failure';
+    } else {
+      ytReason = resolved.error || 'ffmpeg missing';
+    }
   }
 
+  // 3. Du phong SoundCloud ban goc
   try {
     const sc = await searchSoundCloud(keyword);
     if (sc.track) {
@@ -1834,6 +1891,7 @@ app.get('/stream_pcm', async (req, res) => {
         isHls: sc.track.isHls,
         duration: sc.track.duration,
         referer: sc.track.referer,
+        keyword,
       });
       return res.json({
         title: sc.track.title,
@@ -1858,7 +1916,8 @@ app.head('/play/:token', (req, res) => {
   const entry = streamCache.get(id);
   if (!entry) return res.status(404).end();
   res.setHeader('Content-Type', 'audio/mpeg');
-  if (entry.fileSize) res.setHeader('Content-Length', String(entry.fileSize));
+  const size = entry.fileSize || (entry.job?.done && entry.job?.ok ? entry.job.fileSize : 0);
+  if (size) res.setHeader('Content-Length', String(size));
   res.setHeader('Accept-Ranges', 'none');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'close');
@@ -1870,23 +1929,89 @@ app.get('/play/:token', async (req, res) => {
   const entry = streamCache.get(id);
   if (!entry) return res.status(404).type('text/plain; charset=utf-8').send('Stream link expired');
 
-  const prepWaitMs = entry.mode === 'ytdlp_pipe' ? 28000 : 14000;
+  // 1. Truong hop da co san file MP3 hoan chinh tren dia (tu cache YouTube hoac SoundCloud)
+  if (entry.filePath && fs.existsSync(entry.filePath)) {
+    return serveFileWithLength(res, entry.filePath, id);
+  }
+
+  // 2. Truong hop luong YouTube live-streaming dang chay nen (khong bao gio restart yt-dlp)
+  if (entry.mode === 'ytdlp_live' && entry.job) {
+    const job = entry.job;
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) clientClosed = true;
+    });
+
+    const first = await job.firstMp3Promise;
+    if (clientClosed) return;
+
+    if (first.ok) {
+      // Neu trong luc cho file da nen xong hoan toan -> phuc vu file co Content-Length chuan
+      if (job.done && job.ok && job.filePath && fs.existsSync(job.filePath)) {
+        return serveFileWithLength(res, job.filePath, id);
+      }
+
+      // Phat live ngay lap tuc tu cac chunk da gom + tiep tuc nhan chunk moi den het bai
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Accept-Ranges', 'none');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.setHeader('Connection', 'close');
+      res.flushHeaders();
+
+      console.log(`[PLAY] ${id} live-streaming YouTube WARP (buffered=${job.totalMp3Bytes} bytes)`);
+
+      if (job.chunks && job.chunks.length > 0) {
+        const snapshot = Buffer.concat(job.chunks);
+        if (!res.writableEnded) res.write(snapshot);
+      }
+
+      if (job.done) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      const listener = {
+        onChunk(chunk) {
+          if (!res.writableEnded) res.write(chunk);
+        },
+        onEnd() {
+          job.listeners.delete(listener);
+          if (!res.writableEnded) res.end();
+        },
+      };
+      job.listeners.add(listener);
+      res.on('close', () => {
+        job.listeners.delete(listener);
+      });
+      return;
+    }
+
+    // YouTube that bai trong luc chay nen -> tu dong chuyen sang SoundCloud ngay tren /play nay
+    console.warn(`[PLAY] ${id} YouTube job failed (${first.error}), falling back to SoundCloud ...`);
+    if (entry.keyword) {
+      try {
+        const sc = await searchSoundCloud(entry.keyword);
+        if (sc.track && !clientClosed) {
+          console.log(`[PLAY] ${id} SoundCloud fallback OK: ${sc.track.title}`);
+          return await streamTrackLive(id, sc.track, res);
+        }
+      } catch (e) {
+        console.error(`[PLAY] ${id} SoundCloud fallback error:`, e.message);
+      }
+    }
+    if (!res.headersSent) {
+      return res.status(502).type('text/plain; charset=utf-8').send(`YouTube stream failed: ${first.error}`);
+    }
+    return;
+  }
+
+  // 3. Truong hop SoundCloud pre-encode (cho toi da 14s)
   if (!entry.filePath && entry.prepPromise) {
-    await Promise.race([entry.prepPromise, new Promise((r) => setTimeout(r, prepWaitMs))]);
+    await Promise.race([entry.prepPromise, new Promise((r) => setTimeout(r, 14000))]);
   }
   if (entry.filePath && fs.existsSync(entry.filePath)) {
-    const st = fs.statSync(entry.filePath);
-    res.setHeader('Content-Type', 'audio/mpeg');
-    res.setHeader('Content-Length', String(st.size));
-    res.setHeader('Accept-Ranges', 'none');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'close');
-    const rs = fs.createReadStream(entry.filePath);
-    res.on('close', () => { if (!rs.destroyed) rs.destroy(); });
-    rs.on('error', () => { if (!res.writableEnded) res.end(); });
-    console.log(`[PLAY] ${id} serving cached MP3 (${st.size} bytes)`);
-    rs.pipe(res);
-    return;
+    return serveFileWithLength(res, entry.filePath, id);
   }
   if (entry.prepAbort) {
     entry.prepAbort();
@@ -1894,159 +2019,7 @@ app.get('/play/:token', async (req, res) => {
   }
 
   try {
-    if (entry.mode === 'direct_mp3') {
-      const upstream = await axios({
-        method: 'GET', url: entry.url, responseType: 'stream', maxRedirects: 5, timeout: 15000,
-        headers: { 'User-Agent': SC_HEADERS['User-Agent'], Referer: entry.referer || 'https://soundcloud.com/' },
-      });
-      res.setHeader('Content-Type', upstream.headers['content-type'] || 'audio/mpeg');
-      if (upstream.headers['content-length']) res.setHeader('Content-Length', upstream.headers['content-length']);
-      res.setHeader('Connection', 'close');
-      upstream.data.on('error', () => { if (!res.writableEnded) res.end(); });
-      res.on('close', () => { if (!res.writableEnded) upstream.data.destroy(); });
-      upstream.data.pipe(res);
-      return;
-    }
-
-    if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
-      return res.status(500).type('text/plain; charset=utf-8').send(`ffmpeg-static missing: ${ffmpegPath}`);
-    }
-
-    const args = [
-      '-hide_banner', '-loglevel', 'warning',
-      '-fflags', '+genpts', '-analyzeduration', '1500000', '-probesize', '524288',
-      '-i', 'pipe:0',
-      '-vn', '-sn', '-dn', '-threads', '1',
-      '-c:a', 'libmp3lame', '-b:a', '96k', '-compression_level', '9', '-ar', '44100', '-ac', '2',
-      '-write_xing', '0', '-f', 'mp3', 'pipe:1',
-    ];
-
-    const state = { aborted: false, finished: false, ac: new AbortController(), ytProc: null };
-    const ff = spawn(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
-    ff.stdin.on('error', () => {});
-    let started = false;
-    let bytesSent = 0;
-    let stderrBuf = '';
-
-    const cleanup = () => {
-      try { state.ac.abort(); } catch (_) {}
-      if (state.ytProc && !state.ytProc.killed) { try { state.ytProc.kill('SIGKILL'); } catch (_) {} }
-      if (!ff.killed) { try { ff.kill('SIGKILL'); } catch (_) {} }
-    };
-
-    const sendFail = (status, msg) => {
-      lastPlayError = { time: new Date().toISOString(), status, mode: entry.mode, msg };
-      console.error('play failed:', lastPlayError);
-      if (!state.finished && !res.headersSent) {
-        state.finished = true;
-        res.status(status).type('text/plain; charset=utf-8').send(msg);
-      }
-    };
-
-    const startTimeoutMs = entry.mode === 'ytdlp_pipe' ? 45000 : 25000;
-    const startTimer = setTimeout(() => {
-      if (!started && !state.finished) {
-        cleanup();
-        sendFail(504, `ffmpeg timeout after ${Math.round(startTimeoutMs / 1000)}s.\nstderr:\n${stderrBuf || '(empty)'}`);
-      }
-    }, startTimeoutMs);
-
-    ff.stderr.on('data', (chunk) => {
-      stderrBuf = (stderrBuf + chunk.toString('utf8')).slice(-2000);
-    });
-
-    ff.stdout.on('data', (chunk) => {
-      if (state.finished) return;
-      if (!started) {
-        started = true;
-        clearTimeout(startTimer);
-        res.setHeader('Content-Type', 'audio/mpeg');
-        res.setHeader('Cache-Control', 'no-cache');
-        res.setHeader('Accept-Ranges', 'none');
-        res.setHeader('X-Accel-Buffering', 'no');
-        res.setHeader('Connection', 'close');
-        res.flushHeaders();
-      }
-      bytesSent += chunk.length;
-      if (!res.write(chunk)) {
-        ff.stdout.pause();
-        res.once('drain', () => { if (!state.finished) ff.stdout.resume(); });
-      }
-    });
-
-    ff.on('error', (err) => {
-      clearTimeout(startTimer);
-      cleanup();
-      sendFail(500, `ffmpeg spawn error: ${err.message}`);
-    });
-
-    ff.on('close', (code, signal) => {
-      clearTimeout(startTimer);
-      try { state.ac.abort(); } catch (_) {}
-      console.log(`[PLAY] ${id} live closed code=${code} bytes=${bytesSent} aborted=${state.aborted}`);
-      if (!started) {
-        sendFail(502, `ffmpeg exited code=${code} signal=${signal}\n${stderrBuf}`);
-      } else if (!state.finished) {
-        state.finished = true;
-        if (!res.writableEnded) res.end();
-      }
-    });
-
-    res.on('close', () => {
-      clearTimeout(startTimer);
-      if (!res.writableEnded) {
-        state.aborted = true;
-        state.finished = true;
-        cleanup();
-      }
-    });
-
-    if (entry.mode === 'ytdlp_pipe') {
-      const info = await ensureYtDlp();
-      if (!info) {
-        cleanup();
-        return sendFail(500, 'yt-dlp unavailable');
-      }
-      const ytArgs = buildYtDlpArgs(
-        info,
-        `https://www.youtube.com/watch?v=${entry.videoId}`,
-        entry.proxyUrl,
-        entry.cookieFile,
-        entry.customClients || ''
-      );
-      const ytCmd = info.usePython ? 'python3' : info.binPath;
-      const ytCmdArgs = info.usePython ? [info.binPath, ...ytArgs] : ytArgs;
-      const yt = spawn(ytCmd, ytCmdArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
-      state.ytProc = yt;
-      yt.stderr.on('data', (c) => {
-        stderrBuf = (stderrBuf + c.toString('utf8')).slice(-2000);
-      });
-      yt.stdout.pipe(ff.stdin);
-      yt.on('error', () => { if (!ff.stdin.destroyed) ff.stdin.end(); });
-    } else if (entry.isHls || /\.m3u8/i.test(entry.url)) {
-      feedHlsToFfmpeg(entry.url, ff, entry.referer, state).catch((err) => {
-        if (state.aborted || state.finished) return;
-        clearTimeout(startTimer);
-        cleanup();
-        sendFail(502, `HLS feed error: ${err.message}`);
-        if (res.headersSent && !res.writableEnded) res.end();
-      });
-    } else {
-      axios({
-        method: 'GET', url: entry.url, responseType: 'stream', maxRedirects: 5, timeout: 20000,
-        headers: { 'User-Agent': SC_HEADERS['User-Agent'], Referer: entry.referer || 'https://soundcloud.com/' },
-        signal: state.ac.signal,
-      }).then((upstream) => {
-        upstream.data.on('error', () => { if (!ff.stdin.destroyed) ff.stdin.end(); });
-        upstream.data.pipe(ff.stdin);
-      }).catch((err) => {
-        if (state.aborted || state.finished) return;
-        clearTimeout(startTimer);
-        cleanup();
-        sendFail(502, `Upstream feed error: ${err.message}`);
-        if (res.headersSent && !res.writableEnded) res.end();
-      });
-    }
+    await streamTrackLive(id, entry, res);
   } catch (err) {
     lastPlayError = { time: new Date().toISOString(), msg: err.message };
     if (!res.headersSent) res.status(502).type('text/plain; charset=utf-8').send(`Stream failed: ${err.message}`);
@@ -2070,7 +2043,7 @@ app.get('/lyric', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Xiaozhi YouTube WARP Proxy v2.7 running on port ${PORT}`);
+  console.log(`Xiaozhi YouTube WARP Proxy v2.8 running on port ${PORT} (clients=${DEFAULT_YT_CLIENTS})`);
   getYtCookieFile();
   ensureYtDlp();
   if (parseProxyList().includes('__WARP__')) {
