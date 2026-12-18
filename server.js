@@ -5,6 +5,8 @@ const fs = require('fs');
 const os = require('os');
 const { spawn, execFile } = require('child_process');
 const ffmpegPath = require('ffmpeg-static');
+const ytSearch = require('yt-search');
+const ytdl = require('@distube/ytdl-core');
 const { ZingMp3 } = require('zingmp3-api-full');
 
 const app = express();
@@ -14,28 +16,156 @@ if (ffmpegPath) {
   try { fs.chmodSync(ffmpegPath, 0o755); } catch (_) {}
 }
 
+process.on('unhandledRejection', (err) => console.error('UnhandledRejection:', err?.message || err));
+process.on('uncaughtException', (err) => console.error('UncaughtException:', err?.message || err));
+
 const SC_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
   Origin: 'https://soundcloud.com',
   Referer: 'https://soundcloud.com/',
 };
 
 const streamCache = new Map();
+const frameCache = new Map();
 const CACHE_TTL_MS = 15 * 60 * 1000;
+const FRAME_TTL_MS = 30 * 60 * 1000;
+
 let lastPlayError = null;
 let cachedScClientId = null;
 let cachedScClientTime = 0;
+let cachedYtAgent = null;
+let ytAgentInit = false;
+
+function getYtAgent() {
+  if (ytAgentInit) return cachedYtAgent;
+  ytAgentInit = true;
+  const raw = (process.env.YT_COOKIES || '').trim();
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      cachedYtAgent = ytdl.createAgent(parsed);
+      console.log(`Loaded YT_COOKIES (${parsed.length} cookies)`);
+    }
+  } catch (e) {
+    console.warn('Invalid YT_COOKIES JSON:', e.message);
+  }
+  return cachedYtAgent;
+}
 
 function saveStreamEntry(entry) {
   const now = Date.now();
   for (const [k, v] of streamCache.entries()) {
     if (now - v.createdAt > CACHE_TTL_MS) streamCache.delete(k);
   }
-  if (streamCache.size > 80) streamCache.delete(streamCache.keys().next().value);
+  if (streamCache.size >= 20) streamCache.delete(streamCache.keys().next().value);
   const id = crypto.randomBytes(8).toString('hex');
   streamCache.set(id, { ...entry, createdAt: now });
   return id;
 }
+
+function saveFrameCache(key, buf, contentType) {
+  const now = Date.now();
+  for (const [k, v] of frameCache.entries()) {
+    if (now - v.createdAt > FRAME_TTL_MS) frameCache.delete(k);
+  }
+  if (frameCache.size >= 60) frameCache.delete(frameCache.keys().next().value);
+  frameCache.set(key, { buf, contentType, createdAt: now });
+}
+
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timeout (${ms}ms)`)), ms)),
+  ]);
+}
+
+function buildYtFrames(videoId, size = 240) {
+  if (!videoId) return [];
+  return [0, 1, 2, 3].map((idx) => `/frame?id=${encodeURIComponent(videoId)}&idx=${idx}&size=${size}`);
+}
+
+/* ================================================================== */
+/*  YouTube Search + Audio                                            */
+/* ================================================================== */
+
+async function searchYouTube(keyword) {
+  const wantsMix = /(nonstop|mix|remix|dj|medley|lofi|playlist)/i.test(keyword);
+  let ytMeta = null;
+  let ytReason = '';
+
+  try {
+    const res = await withTimeout(ytSearch(keyword), 8000, 'yt-search');
+    const videos = (res?.videos || []).filter((v) => v && v.videoId && !v.live && (v.seconds || 0) >= 35);
+    if (videos.length === 0) {
+      return { ytMeta: null, track: null, ytReason: 'No YouTube videos found' };
+    }
+
+    const ordered = [...videos].sort((a, b) => {
+      const aLong = !wantsMix && (a.seconds || 0) > 600 ? 1 : 0;
+      const bLong = !wantsMix && (b.seconds || 0) > 600 ? 1 : 0;
+      return aLong - bLong;
+    });
+
+    const top = ordered[0];
+    ytMeta = {
+      videoId: top.videoId,
+      title: top.title || keyword,
+      artist: top.author?.name || '',
+      duration: top.seconds || 0,
+      frames: buildYtFrames(top.videoId, 240),
+    };
+
+    if (process.env.DISABLE_YT_AUDIO === '1') {
+      return { ytMeta, track: null, ytReason: 'YT audio disabled by env' };
+    }
+
+    const agent = getYtAgent();
+    const opts = agent ? { agent } : {};
+    for (const v of ordered.slice(0, 2)) {
+      try {
+        const videoUrl = `https://www.youtube.com/watch?v=${v.videoId}`;
+        const info = await withTimeout(ytdl.getInfo(videoUrl, opts), 9000, 'ytdl.getInfo');
+        const audioFormats = ytdl.filterFormats(info.formats, 'audioonly');
+        const picked =
+          audioFormats.find((f) => (f.mimeType || '').includes('audio/mp4')) ||
+          audioFormats.find((f) => (f.mimeType || '').includes('audio/webm')) ||
+          audioFormats[0];
+
+        if (picked && picked.url) {
+          ytMeta = {
+            videoId: v.videoId,
+            title: info.videoDetails?.title || v.title || keyword,
+            artist: info.videoDetails?.author?.name || v.author?.name || '',
+            duration: parseInt(info.videoDetails?.lengthSeconds || v.seconds || 0, 10) || 0,
+            frames: buildYtFrames(v.videoId, 240),
+          };
+          return {
+            ytMeta,
+            track: {
+              mode: 'youtube',
+              ytInfo: info,
+              ytFormat: picked,
+              url: picked.url,
+              referer: 'https://www.youtube.com/',
+            },
+            ytReason: '',
+          };
+        }
+      } catch (e) {
+        ytReason = e.message;
+      }
+    }
+  } catch (e) {
+    ytReason = e.message;
+  }
+
+  return { ytMeta, track: null, ytReason };
+}
+
+/* ================================================================== */
+/*  SoundCloud Fallback                                               */
+/* ================================================================== */
 
 async function getSoundCloudClientId(forceRefresh = false) {
   if (!forceRefresh && cachedScClientId && Date.now() - cachedScClientTime < 6 * 3600 * 1000) {
@@ -122,12 +252,14 @@ async function searchSoundCloud(keyword) {
           const proto = (picked.format?.protocol || '').toLowerCase();
           const mime = (picked.format?.mime_type || '').toLowerCase();
           const isDirectMp3 = proto === 'progressive' && mime.startsWith('audio/mpeg');
+          const artwork = (t.artwork_url || t.user?.avatar_url || '').replace('-large.', '-t500x500.');
           return {
             track: {
               title: t.title || keyword,
               artist: t.user?.username || '',
               duration: Math.round((t.duration || 0) / 1000),
               url: meta.data.url,
+              artwork,
               mode: isDirectMp3 ? 'direct_mp3' : 'ffmpeg_mp3',
               isHls: proto === 'hls',
               preset: picked.preset || `${proto}:${mime}`,
@@ -145,6 +277,77 @@ async function searchSoundCloud(keyword) {
   }
   return { track: null, debug };
 }
+
+/* ================================================================== */
+/*  Image Frame Processor (240x240 Baseline JPEG / RGB565)            */
+/* ================================================================== */
+
+function convertImageWithFfmpeg(imgBuf, size, isYtLetterbox, fmt) {
+  return new Promise((resolve, reject) => {
+    if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
+      return reject(new Error('ffmpeg-static missing'));
+    }
+    // Ảnh YouTube hqdefault/hq1/hq2/hq3 là 480x360 có viền đen trên dưới 45px -> cắt tâm 270x270 để hết sạch viền đen
+    const vf = isYtLetterbox
+      ? `crop=min(iw\\,ih*0.75):min(iw\\,ih*0.75):(iw-min(iw\\,ih*0.75))/2:(ih-min(iw\\,ih*0.75))/2,scale=${size}:${size}:flags=lanczos`
+      : `scale=${size}:${size}:force_original_aspect_ratio=increase:flags=lanczos,crop=${size}:${size}`;
+
+    const outArgs =
+      fmt === 'rgb565'
+        ? ['-pix_fmt', 'rgb565le', '-f', 'rawvideo', 'pipe:1']
+        : fmt === 'rgb565be'
+          ? ['-pix_fmt', 'rgb565be', '-f', 'rawvideo', 'pipe:1']
+          : ['-c:v', 'mjpeg', '-q:v', '6', '-pix_fmt', 'yuvj420p', '-f', 'mjpeg', 'pipe:1'];
+
+    const args = [
+      '-hide_banner', '-loglevel', 'error',
+      '-i', 'pipe:0',
+      '-vf', vf,
+      '-frames:v', '1',
+      ...outArgs,
+    ];
+
+    const ff = spawn(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const chunks = [];
+    let errText = '';
+    const timer = setTimeout(() => {
+      try { ff.kill('SIGKILL'); } catch (_) {}
+      reject(new Error('ffmpeg frame timeout'));
+    }, 8000);
+
+    ff.stdin.on('error', () => {});
+    ff.stdout.on('data', (c) => chunks.push(c));
+    ff.stderr.on('data', (c) => { if (errText.length < 500) errText += c.toString(); });
+    ff.on('error', (e) => { clearTimeout(timer); reject(e); });
+    ff.on('close', (code) => {
+      clearTimeout(timer);
+      const out = Buffer.concat(chunks);
+      if (code === 0 && out.length > 0) resolve(out);
+      else reject(new Error(`ffmpeg frame exit=${code}: ${errText}`));
+    });
+    ff.stdin.end(imgBuf);
+  });
+}
+
+function isAllowedArtworkUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
+    const h = u.hostname.toLowerCase();
+    return (
+      h.endsWith('.ytimg.com') ||
+      h.endsWith('.sndcdn.com') ||
+      h.endsWith('.zmdcdn.me') ||
+      h.endsWith('.zadn.vn')
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+/* ================================================================== */
+/*  HLS + Stream Pipe Helpers                                         */
+/* ================================================================== */
 
 async function writeToStdin(stream, buf) {
   if (!stream || stream.destroyed || stream.writableEnded) return false;
@@ -223,11 +426,21 @@ async function feedHlsToFfmpeg(playlistUrl, ff, referer, state) {
   if (!ff.stdin.destroyed && !ff.stdin.writableEnded) ff.stdin.end();
 }
 
-app.get('/', (req, res) => res.status(200).send('Xiaozhi Music Proxy OK'));
+/* ================================================================== */
+/*  HTTP Routes                                                       */
+/* ================================================================== */
+
+app.get('/', (req, res) => res.status(200).send('Xiaozhi YouTube + MV Proxy v2 OK'));
 app.get('/health', (req, res) => res.status(200).send('OK'));
 
 app.get('/debug_error', (req, res) => {
-  res.json({ ffmpeg_path: ffmpegPath || null, cache_size: streamCache.size, last_play_error: lastPlayError });
+  res.json({
+    ffmpeg_path: ffmpegPath || null,
+    has_yt_cookies: Boolean(getYtAgent()),
+    stream_cache: streamCache.size,
+    frame_cache: frameCache.size,
+    last_play_error: lastPlayError,
+  });
 });
 
 app.get('/debug_ffmpeg', (req, res) => {
@@ -253,52 +466,177 @@ app.get('/debug_ffmpeg', (req, res) => {
   });
 });
 
+app.get('/frame', async (req, res) => {
+  const id = (req.query.id || '').trim();
+  const rawUrl = (req.query.url || '').trim();
+  const idx = Math.max(0, Math.min(3, parseInt(req.query.idx || '0', 10) || 0));
+  const size = Math.max(64, Math.min(320, parseInt(req.query.size || '240', 10) || 240));
+  const fmt = ['jpg', 'rgb565', 'rgb565be'].includes(req.query.fmt) ? req.query.fmt : 'jpg';
+
+  let cacheKey = '';
+  let candidateUrls = [];
+  let isYtLetterbox = false;
+
+  if (id) {
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(id)) return res.status(400).send('Invalid YouTube id');
+    const ytFiles = ['hqdefault.jpg', 'hq1.jpg', 'hq2.jpg', 'hq3.jpg'];
+    candidateUrls = [
+      `https://i.ytimg.com/vi/${id}/${ytFiles[idx]}`,
+      `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+    ];
+    isYtLetterbox = true;
+    cacheKey = `yt:${id}:${idx}:${size}:${fmt}`;
+  } else if (rawUrl) {
+    if (!isAllowedArtworkUrl(rawUrl)) return res.status(400).send('Unsupported image host');
+    candidateUrls = [rawUrl];
+    isYtLetterbox = false;
+    cacheKey = `url:${crypto.createHash('md5').update(rawUrl).digest('hex')}:${size}:${fmt}`;
+  } else {
+    return res.status(400).send('Missing id or url');
+  }
+
+  const cached = frameCache.get(cacheKey);
+  if (cached && Date.now() - cached.createdAt < FRAME_TTL_MS) {
+    res.setHeader('Content-Type', cached.contentType);
+    res.setHeader('Content-Length', String(cached.buf.length));
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+    return res.send(cached.buf);
+  }
+
+  let imgBuf = null;
+  for (const u of candidateUrls) {
+    try {
+      const r = await axios.get(u, {
+        responseType: 'arraybuffer',
+        timeout: 8000,
+        headers: { 'User-Agent': SC_HEADERS['User-Agent'] },
+      });
+      if (r.data && r.data.byteLength > 1500) {
+        imgBuf = Buffer.from(r.data);
+        break;
+      }
+    } catch (_) {}
+  }
+
+  if (!imgBuf) return res.status(404).send('Frame not found');
+
+  try {
+    const outBuf = await convertImageWithFfmpeg(imgBuf, size, isYtLetterbox, fmt);
+    const contentType = fmt === 'jpg' ? 'image/jpeg' : 'application/octet-stream';
+    saveFrameCache(cacheKey, outBuf, contentType);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Length', String(outBuf.length));
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+    return res.send(outBuf);
+  } catch (err) {
+    console.error('Frame convert failed:', err.message);
+    return res.status(500).send('Frame processing failed');
+  }
+});
+
 app.get('/stream_pcm', async (req, res) => {
   const song = (req.query.song || '').trim();
   const artist = (req.query.artist || '').trim();
   const keyword = artist ? `${song} ${artist}` : song;
   if (!keyword) return res.status(400).json({ error: 'Missing song query' });
 
-  let zingLyricId = null;
-  let zingReason = '';
-  try {
-    const search = await ZingMp3.search(keyword);
-    const songs = search?.data?.songs || [];
-    if (songs.length > 0) {
-      zingLyricId = songs[0].encodeId || null;
-      for (const item of songs.slice(0, 3)) {
-        try {
-          const stream = await ZingMp3.getSong(item.encodeId);
-          const url128 = stream?.data?.['128'];
-          if (stream?.err === 0 && typeof url128 === 'string' && url128.startsWith('http')) {
-            const id = saveStreamEntry({ url: url128, mode: 'direct_mp3', isHls: false, referer: 'https://zingmp3.vn/' });
-            return res.json({
-              title: item.title || song, artist: item.artistsNames || artist || '',
-              audio_url: `/play/${id}.mp3`, lyric_url: `/lyric?id=${encodeURIComponent(item.encodeId)}`,
-              duration: item.duration || 0, source: 'zingmp3',
-            });
-          }
-          zingReason = String(stream?.msg || `err=${stream?.err}`);
-          if (zingReason.toLowerCase().includes('quốc gia')) break;
-        } catch (e) { zingReason = e.message; }
-      }
-    }
-  } catch (e) { zingReason = e.message; }
+  // Chạy song song tìm YouTube + tìm lời bài hát ZingMp3 (giới hạn 3.5s cho Zing để không làm chậm)
+  const ytPromise = searchYouTube(keyword);
+  const zingSearchPromise = withTimeout(ZingMp3.search(keyword), 3500, 'zing-search').catch(() => null);
 
+  const [yt, zingSearch] = await Promise.all([ytPromise, zingSearchPromise]);
+  const zingSongs = zingSearch?.data?.songs || [];
+  const zingLyricId = zingSongs[0]?.encodeId || null;
+
+  const buildMediaFields = (fallbackArtwork) => {
+    if (yt.ytMeta && yt.ytMeta.videoId) {
+      return {
+        youtube_id: yt.ytMeta.videoId,
+        cover_url: yt.ytMeta.frames[0],
+        frames: yt.ytMeta.frames,
+      };
+    }
+    if (fallbackArtwork && isAllowedArtworkUrl(fallbackArtwork)) {
+      const f = `/frame?url=${encodeURIComponent(fallbackArtwork)}&size=240`;
+      return { youtube_id: '', cover_url: f, frames: [f] };
+    }
+    return { youtube_id: '', cover_url: '', frames: [] };
+  };
+
+  // 1. Ưu tiên phát nhạc trực tiếp từ YouTube
+  if (yt.track && yt.ytMeta) {
+    const id = saveStreamEntry(yt.track);
+    return res.json({
+      title: yt.ytMeta.title,
+      artist: yt.ytMeta.artist,
+      audio_url: `/play/${id}.mp3`,
+      lyric_url: zingLyricId ? `/lyric?id=${encodeURIComponent(zingLyricId)}` : '',
+      duration: yt.ytMeta.duration,
+      source: 'youtube',
+      ...buildMediaFields(''),
+    });
+  }
+
+  // 2. Dự phòng 1: ZingMp3 (vẫn gắn kèm 4 khung ảnh MV YouTube nếu yt-search tìm thấy)
+  let zingReason = '';
+  for (const item of zingSongs.slice(0, 3)) {
+    try {
+      const stream = await ZingMp3.getSong(item.encodeId);
+      const url128 = stream?.data?.['128'];
+      if (stream?.err === 0 && typeof url128 === 'string' && url128.startsWith('http')) {
+        const id = saveStreamEntry({ url: url128, mode: 'direct_mp3', isHls: false, referer: 'https://zingmp3.vn/' });
+        return res.json({
+          title: item.title || song,
+          artist: item.artistsNames || artist || '',
+          audio_url: `/play/${id}.mp3`,
+          lyric_url: `/lyric?id=${encodeURIComponent(item.encodeId)}`,
+          duration: item.duration || 0,
+          source: 'zingmp3',
+          yt_fallback_reason: yt.ytReason || undefined,
+          ...buildMediaFields(item.thumbnailM || item.thumbnail || ''),
+        });
+      }
+      zingReason = String(stream?.msg || `err=${stream?.err}`);
+      if (zingReason.toLowerCase().includes('quốc gia')) break;
+    } catch (e) {
+      zingReason = e.message;
+    }
+  }
+
+  // 3. Dự phòng 2: SoundCloud (vẫn gắn kèm 4 khung ảnh MV YouTube nếu có)
   try {
     const sc = await searchSoundCloud(keyword);
     if (sc.track) {
-      const id = saveStreamEntry({ url: sc.track.url, mode: sc.track.mode, isHls: sc.track.isHls, referer: sc.track.referer });
+      const id = saveStreamEntry({
+        url: sc.track.url,
+        mode: sc.track.mode,
+        isHls: sc.track.isHls,
+        referer: sc.track.referer,
+      });
       return res.json({
-        title: sc.track.title, artist: sc.track.artist,
+        title: sc.track.title,
+        artist: sc.track.artist,
         audio_url: `/play/${id}.mp3`,
         lyric_url: zingLyricId ? `/lyric?id=${encodeURIComponent(zingLyricId)}` : '',
-        duration: sc.track.duration, source: `soundcloud_${sc.track.preset}`,
+        duration: sc.track.duration,
+        source: `soundcloud_${sc.track.preset}`,
+        yt_fallback_reason: yt.ytReason || undefined,
+        ...buildMediaFields(sc.track.artwork || ''),
       });
     }
-    return res.status(404).json({ error: 'No playable stream found', zing_reason: zingReason, sc_debug: sc.debug });
+    return res.status(404).json({
+      error: 'No playable stream found',
+      yt_reason: yt.ytReason,
+      zing_reason: zingReason,
+      sc_debug: sc.debug,
+    });
   } catch (err) {
-    return res.status(502).json({ error: 'Both sources failed', zing_reason: zingReason, sc_reason: err.message });
+    return res.status(502).json({
+      error: 'All sources failed',
+      yt_reason: yt.ytReason,
+      zing_reason: zingReason,
+      sc_reason: err.message,
+    });
   }
 });
 
@@ -343,7 +681,7 @@ app.get('/play/:token', async (req, res) => {
       '-f', 'mp3', 'pipe:1',
     ];
 
-    const state = { aborted: false, finished: false, ac: new AbortController() };
+    const state = { aborted: false, finished: false, ac: new AbortController(), ytStream: null };
     const ff = spawn(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     ff.stdin.on('error', () => {});
     let started = false;
@@ -351,11 +689,12 @@ app.get('/play/:token', async (req, res) => {
 
     const cleanup = () => {
       try { state.ac.abort(); } catch (_) {}
+      if (state.ytStream) { try { state.ytStream.destroy(); } catch (_) {} }
       if (!ff.killed) { try { ff.kill('SIGKILL'); } catch (_) {} }
     };
 
     const sendFail = (status, msg) => {
-      lastPlayError = { time: new Date().toISOString(), status, is_hls: Boolean(entry.isHls), msg };
+      lastPlayError = { time: new Date().toISOString(), status, mode: entry.mode, msg };
       console.error('play failed:', lastPlayError);
       if (!state.finished && !res.headersSent) {
         state.finished = true;
@@ -418,7 +757,19 @@ app.get('/play/:token', async (req, res) => {
       }
     });
 
-    if (entry.isHls || /\.m3u8/i.test(entry.url)) {
+    if (entry.mode === 'youtube' && entry.ytInfo && entry.ytFormat) {
+      const ytStream = ytdl.downloadFromInfo(entry.ytInfo, {
+        format: entry.ytFormat,
+        highWaterMark: 1 << 18,
+      });
+      state.ytStream = ytStream;
+      ytStream.on('error', (err) => {
+        if (state.aborted || state.finished) return;
+        console.error('YouTube stream error:', err.message);
+        if (!ff.stdin.destroyed) ff.stdin.end();
+      });
+      ytStream.pipe(ff.stdin);
+    } else if (entry.isHls || /\.m3u8/i.test(entry.url)) {
       feedHlsToFfmpeg(entry.url, ff, entry.referer, state).catch((err) => {
         if (state.aborted || state.finished) return;
         clearTimeout(startTimer);
@@ -465,5 +816,5 @@ app.get('/lyric', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Xiaozhi Music Proxy running on port ${PORT}`);
+  console.log(`Xiaozhi YouTube + MV Proxy running on port ${PORT}`);
 });
