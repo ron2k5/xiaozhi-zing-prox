@@ -1,9 +1,12 @@
 const express = require('express');
 const axios = require('axios');
 const crypto = require('crypto');
+const dns = require('dns').promises;
 const fs = require('fs');
+const net = require('net');
 const os = require('os');
 const path = require('path');
+const tls = require('tls');
 const { spawn, execFile } = require('child_process');
 const ffmpegPath = require('ffmpeg-static');
 const ytSearch = require('yt-search');
@@ -21,8 +24,17 @@ const YTDLP_PY_PATH = path.join(os.tmpdir(), 'yt-dlp-zipapp');
 const YTDLP_BIN_PATH = path.join(os.tmpdir(), 'yt-dlp-bin');
 const YTDLP_CACHE_DIR = path.join(os.tmpdir(), 'ytdlp_cache');
 const YT_COOKIE_FILE = path.join(os.tmpdir(), 'yt_cookies.txt');
+
+const WARP_DIR = path.join(os.tmpdir(), 'warp_proxy');
+const WARP_ACCOUNT_FILE = path.join(WARP_DIR, 'warp_account.json');
+const WARP_CONF_FILE = path.join(WARP_DIR, 'wireproxy.conf');
+const WARP_SOCKS_PORT = 40000;
+const WARP_SOCKS_URL = `socks5h://127.0.0.1:${WARP_SOCKS_PORT}`;
+const WARP_PORTS = [2408, 500, 1701, 4500];
+
 try { fs.mkdirSync(TMP_AUDIO_DIR, { recursive: true }); } catch (_) {}
 try { fs.mkdirSync(YTDLP_CACHE_DIR, { recursive: true }); } catch (_) {}
+try { fs.mkdirSync(WARP_DIR, { recursive: true }); } catch (_) {}
 
 process.on('unhandledRejection', (err) => console.error('UnhandledRejection:', err?.message || err));
 process.on('uncaughtException', (err) => console.error('UncaughtException:', err?.message || err));
@@ -55,6 +67,18 @@ let preferredUseCookie = null;
 
 let relayCache = { fetchedAt: 0, piped: [], invidious: [], lastGood: null };
 
+let warpInitPromise = null;
+let warpState = {
+  ready: false,
+  proc: null,
+  binPath: null,
+  endpoint: null,
+  trace: null,
+  lastError: null,
+  stderrTail: '',
+  attempts: [],
+};
+
 function removeTmpFile(fp) {
   if (!fp) return;
   try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
@@ -73,17 +97,504 @@ function pruneTmpFiles() {
   } catch (_) {}
 }
 
+function findFileRecursive(dir, targetName) {
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        const found = findFileRecursive(full, targetName);
+        if (found) return found;
+      } else if (e.name === targetName) {
+        return full;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+/* ================================================================== */
+/*  Cloudflare WARP via wireproxy (Userspace SOCKS5 Proxy)            */
+/* ================================================================== */
+
+function generateWgKeyPair() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519');
+  const privDer = privateKey.export({ type: 'pkcs8', format: 'der' });
+  const pubDer = publicKey.export({ type: 'spki', format: 'der' });
+  return {
+    privateKey: privDer.slice(-32).toString('base64'),
+    publicKey: pubDer.slice(-32).toString('base64'),
+  };
+}
+
+function createSocketReader(socket) {
+  let buf = Buffer.alloc(0);
+  let waiter = null;
+  let closed = false;
+  let errObj = null;
+
+  const flush = () => {
+    if (!waiter) return;
+    if (buf.length >= waiter.n) {
+      const out = buf.slice(0, waiter.n);
+      buf = buf.slice(waiter.n);
+      const w = waiter;
+      waiter = null;
+      w.resolve(out);
+    } else if (errObj) {
+      const w = waiter;
+      waiter = null;
+      w.reject(errObj);
+    } else if (closed) {
+      const w = waiter;
+      waiter = null;
+      w.reject(new Error('SOCKS5 socket closed unexpectedly'));
+    }
+  };
+
+  const onData = (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    flush();
+  };
+  const onErr = (err) => { errObj = err; flush(); };
+  const onClose = () => { closed = true; flush(); };
+
+  socket.on('data', onData);
+  socket.on('error', onErr);
+  socket.on('close', onClose);
+
+  return {
+    read(n) {
+      return new Promise((resolve, reject) => {
+        waiter = { n, resolve, reject };
+        flush();
+      });
+    },
+    detach() {
+      socket.off('data', onData);
+      socket.off('error', onErr);
+      socket.off('close', onClose);
+      return buf;
+    },
+  };
+}
+
+function checkWarpTrace(timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const targetHost = 'www.cloudflare.com';
+    const targetPort = 443;
+    let settled = false;
+    let tlsSock = null;
+
+    const sock = net.connect(WARP_SOCKS_PORT, '127.0.0.1');
+    const done = (err, data) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { if (tlsSock) tlsSock.destroy(); } catch (_) {}
+      try { sock.destroy(); } catch (_) {}
+      if (err) reject(err);
+      else resolve(data);
+    };
+
+    const timer = setTimeout(() => done(new Error(`WARP trace timeout (${timeoutMs}ms)`)), timeoutMs);
+    sock.on('error', (err) => done(err));
+
+    sock.once('connect', async () => {
+      try {
+        const reader = createSocketReader(sock);
+        sock.write(Buffer.from([0x05, 0x01, 0x00]));
+        const authResp = await reader.read(2);
+        if (authResp[0] !== 0x05 || authResp[1] !== 0x00) {
+          return done(new Error(`SOCKS5 auth rejected: ${authResp.toString('hex')}`));
+        }
+
+        const hostBuf = Buffer.from(targetHost, 'ascii');
+        const portBuf = Buffer.alloc(2);
+        portBuf.writeUInt16BE(targetPort, 0);
+        sock.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]), hostBuf, portBuf]));
+
+        const head = await reader.read(4);
+        if (head[0] !== 0x05 || head[1] !== 0x00) {
+          return done(new Error(`SOCKS5 connect rejected: rep=${head[1]}`));
+        }
+        const atyp = head[3];
+        if (atyp === 0x01) await reader.read(6);
+        else if (atyp === 0x04) await reader.read(18);
+        else if (atyp === 0x03) {
+          const lenBuf = await reader.read(1);
+          await reader.read(lenBuf[0] + 2);
+        }
+
+        reader.detach();
+        tlsSock = tls.connect({ socket: sock, servername: targetHost });
+        let rawResp = '';
+        tlsSock.on('error', (err) => done(err));
+        tlsSock.on('data', (c) => { rawResp += c.toString('utf8'); });
+        tlsSock.on('end', () => {
+          const parts = rawResp.split('\r\n\r\n');
+          const body = parts.slice(1).join('\r\n\r\n').trim();
+          const info = {};
+          for (const line of body.split('\n')) {
+            const eq = line.indexOf('=');
+            if (eq > 0) info[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+          }
+          if (!info.warp && !info.ip) {
+            return done(new Error(`Invalid trace response: ${rawResp.slice(0, 120)}`));
+          }
+          done(null, info);
+        });
+        tlsSock.on('secureConnect', () => {
+          tlsSock.write(`GET /cdn-cgi/trace HTTP/1.1\r\nHost: ${targetHost}\r\nUser-Agent: curl/8.0\r\nConnection: close\r\n\r\n`);
+        });
+      } catch (err) {
+        done(err);
+      }
+    });
+  });
+}
+
+async function downloadFile(url, destPath) {
+  const partPath = `${destPath}.part`;
+  const resp = await axios.get(url, {
+    responseType: 'stream',
+    maxRedirects: 5,
+    timeout: 60000,
+    headers: { 'User-Agent': SC_HEADERS['User-Agent'] },
+  });
+  await new Promise((resolve, reject) => {
+    const ws = fs.createWriteStream(partPath);
+    resp.data.on('error', reject);
+    ws.on('error', reject);
+    ws.on('finish', resolve);
+    resp.data.pipe(ws);
+  });
+  fs.chmodSync(partPath, 0o755);
+  fs.renameSync(partPath, destPath);
+}
+
+async function ensureWireproxyBinary() {
+  if (warpState.binPath && fs.existsSync(warpState.binPath)) return warpState.binPath;
+
+  const extractDir = path.join(WARP_DIR, 'bin');
+  try { fs.mkdirSync(extractDir, { recursive: true }); } catch (_) {}
+
+  const existing = findFileRecursive(extractDir, 'wireproxy');
+  if (existing && fs.statSync(existing).size > 2 * 1024 * 1024) {
+    fs.chmodSync(existing, 0o755);
+    warpState.binPath = existing;
+    return existing;
+  }
+
+  const arch = os.arch() === 'arm64' ? 'arm64' : 'amd64';
+  const candidateUrls = [];
+
+  try {
+    const rel = await axios.get('https://api.github.com/repos/windtf/wireproxy/releases/latest', {
+      timeout: 12000,
+      headers: { 'User-Agent': 'xiaozhi-proxy', Accept: 'application/vnd.github+json' },
+    });
+    const assets = Array.isArray(rel.data?.assets) ? rel.data.assets : [];
+    const rx = new RegExp(`linux[_-]${arch}.*\\.tar\\.gz$`, 'i');
+    const matched = assets.find((a) => rx.test(a.name || ''));
+    if (matched?.browser_download_url) candidateUrls.push(matched.browser_download_url);
+  } catch (e) {
+    console.warn('[WARP] GitHub API failed:', e.message);
+  }
+
+  if (candidateUrls.length === 0) {
+    try {
+      const redir = await axios.get('https://github.com/windtf/wireproxy/releases/latest', {
+        timeout: 12000,
+        maxRedirects: 5,
+        headers: { 'User-Agent': SC_HEADERS['User-Agent'] },
+      });
+      const finalUrl = redir.request?.res?.responseUrl || '';
+      const m = finalUrl.match(/\/tag\/([^/?#]+)/);
+      if (m && m[1]) {
+        const tag = m[1];
+        candidateUrls.push(`https://github.com/windtf/wireproxy/releases/download/${tag}/wireproxy_linux_${arch}.tar.gz`);
+      }
+    } catch (e) {
+      console.warn('[WARP] GitHub tag lookup failed:', e.message);
+    }
+  }
+
+  if (candidateUrls.length === 0) {
+    throw new Error('Cannot discover wireproxy release asset URL');
+  }
+
+  const tgzPath = path.join(WARP_DIR, 'wireproxy.tar.gz');
+  console.log(`[WARP] Downloading ${candidateUrls[0]} ...`);
+  await downloadFile(candidateUrls[0], tgzPath);
+
+  await new Promise((resolve, reject) => {
+    execFile('tar', ['-xzf', tgzPath, '-C', extractDir], { timeout: 20000 }, (err, _stdout, stderr) => {
+      if (err) reject(new Error(`tar extract failed: ${stderr || err.message}`));
+      else resolve();
+    });
+  });
+  removeTmpFile(tgzPath);
+
+  const binPath = findFileRecursive(extractDir, 'wireproxy');
+  if (!binPath) throw new Error('wireproxy binary not found after extraction');
+  fs.chmodSync(binPath, 0o755);
+  warpState.binPath = binPath;
+  console.log(`[WARP] wireproxy ready at ${binPath}`);
+  return binPath;
+}
+
+async function getOrRegisterWarpAccount(forceNew = false) {
+  if (!forceNew && fs.existsSync(WARP_ACCOUNT_FILE)) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(WARP_ACCOUNT_FILE, 'utf8'));
+      if (saved.privateKey && saved.peerPublicKey && saved.v4 && saved.endpointHost) {
+        return saved;
+      }
+    } catch (_) {}
+  }
+
+  const keys = generateWgKeyPair();
+  const installId = crypto.randomBytes(11).toString('hex');
+  const headers = {
+    'Content-Type': 'application/json; charset=UTF-8',
+    'User-Agent': 'okhttp/3.12.1',
+    'CF-Client-Version': 'a-6.11-2223',
+  };
+
+  console.log('[WARP] Registering ephemeral Cloudflare WARP account ...');
+  const regResp = await axios.post(
+    'https://api.cloudflareclient.com/v0a2158/reg',
+    {
+      key: keys.publicKey,
+      install_id: installId,
+      fcm_token: `${installId}:APA91b${crypto.randomBytes(16).toString('hex')}`,
+      tos: new Date().toISOString(),
+      model: 'PC',
+      serial_number: '',
+      locale: 'en_US',
+    },
+    { headers, timeout: 15000 }
+  );
+
+  const data = regResp.data || {};
+  const peer = data.config?.peers?.[0] || {};
+  const addrV4 = data.config?.interface?.addresses?.v4;
+  const peerPubKey = peer.public_key;
+  const rawEndpoint = peer.endpoint?.host || 'engage.cloudflareclient.com:2408';
+
+  if (!addrV4 || !peerPubKey) {
+    throw new Error(`Invalid WARP reg response: ${JSON.stringify(data).slice(0, 200)}`);
+  }
+
+  if (data.id && data.token && data.warp_enabled === false) {
+    await axios.patch(
+      `https://api.cloudflareclient.com/v0a2158/reg/${data.id}`,
+      { warp_enabled: true },
+      { headers: { ...headers, Authorization: `Bearer ${data.token}` }, timeout: 10000 }
+    ).catch(() => {});
+  }
+
+  const hostOnly = rawEndpoint.replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+  const account = {
+    privateKey: keys.privateKey,
+    peerPublicKey: peerPubKey,
+    v4: addrV4,
+    endpointHost: hostOnly,
+    createdAt: new Date().toISOString(),
+  };
+  fs.writeFileSync(WARP_ACCOUNT_FILE, JSON.stringify(account), { mode: 0o600 });
+  console.log(`[WARP] Registered OK (addr=${addrV4}, host=${hostOnly})`);
+  return account;
+}
+
+function stopWireproxy() {
+  if (warpState.proc) {
+    try { warpState.proc.kill('SIGKILL'); } catch (_) {}
+    warpState.proc = null;
+  }
+  warpState.ready = false;
+}
+
+async function resolveEndpointHost(host) {
+  const custom = (process.env.WARP_ENDPOINT || '').trim();
+  if (custom) return custom;
+  if (/^[a-z]/i.test(host)) {
+    try {
+      const ips = await dns.resolve4(host);
+      if (ips && ips.length > 0) return ips[0];
+    } catch (_) {}
+  }
+  return host;
+}
+
+async function startWireproxyWithConfig(binPath, confText, endpointLabel) {
+  stopWireproxy();
+  await new Promise((r) => setTimeout(r, 150));
+
+  fs.writeFileSync(WARP_CONF_FILE, confText, { mode: 0o600 });
+  warpState.stderrTail = '';
+
+  const proc = spawn(binPath, ['-c', WARP_CONF_FILE], { stdio: ['ignore', 'pipe', 'pipe'] });
+  warpState.proc = proc;
+
+  let exitedEarly = false;
+  let exitInfo = '';
+  const appendLog = (chunk) => {
+    warpState.stderrTail = (warpState.stderrTail + chunk.toString('utf8')).slice(-2000);
+  };
+  proc.stdout.on('data', appendLog);
+  proc.stderr.on('data', appendLog);
+  proc.on('exit', (code, sig) => {
+    exitedEarly = true;
+    exitInfo = `code=${code} signal=${sig}`;
+    if (warpState.proc === proc) {
+      warpState.proc = null;
+      warpState.ready = false;
+    }
+  });
+  proc.on('error', (err) => {
+    exitedEarly = true;
+    exitInfo = err.message;
+  });
+
+  await new Promise((r) => setTimeout(r, 1000));
+  if (exitedEarly) {
+    throw new Error(`wireproxy exited (${exitInfo}): ${warpState.stderrTail.slice(-300)}`);
+  }
+
+  let lastErr = null;
+  for (let i = 0; i < 2; i++) {
+    try {
+      const trace = await checkWarpTrace(7000);
+      const isWarp = trace.warp === 'on' || trace.warp === 'plus';
+      if (!isWarp) {
+        throw new Error(`Trace reachable but warp=${trace.warp} (ip=${trace.ip})`);
+      }
+      warpState.ready = true;
+      warpState.endpoint = endpointLabel;
+      warpState.trace = trace;
+      warpState.lastError = null;
+      console.log(`[WARP] Tunnel UP via ${endpointLabel} (ip=${trace.ip}, loc=${trace.loc}, colo=${trace.colo}, warp=${trace.warp})`);
+      return true;
+    } catch (err) {
+      lastErr = err;
+      if (exitedEarly) break;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+
+  stopWireproxy();
+  throw lastErr || new Error('WARP trace check failed');
+}
+
+async function ensureWarp(forceRestart = false) {
+  if (process.env.DISABLE_WARP === '1') {
+    warpState.lastError = 'Disabled by DISABLE_WARP=1';
+    return false;
+  }
+
+  if (!forceRestart && warpState.ready && warpState.proc) {
+    return true;
+  }
+
+  if (warpInitPromise && !forceRestart) {
+    return warpInitPromise;
+  }
+
+  warpInitPromise = (async () => {
+    warpState.attempts = [];
+    const binPath = await ensureWireproxyBinary();
+
+    const customConf = (process.env.WARP_CONFIG || '').trim();
+    if (customConf) {
+      let conf = customConf;
+      if (!/\[socks5\]/i.test(conf)) {
+        conf += `\n\n[Socks5]\nBindAddress = 127.0.0.1:${WARP_SOCKS_PORT}\n`;
+      }
+      try {
+        await startWireproxyWithConfig(binPath, conf, 'custom_WARP_CONFIG');
+        warpState.attempts.push({ endpoint: 'custom_WARP_CONFIG', ok: true, error: null });
+        return true;
+      } catch (e) {
+        warpState.lastError = e.message;
+        warpState.attempts.push({ endpoint: 'custom_WARP_CONFIG', ok: false, error: e.message });
+        return false;
+      }
+    }
+
+    const account = await getOrRegisterWarpAccount(forceRestart);
+    const resolvedHost = await resolveEndpointHost(account.endpointHost);
+
+    const endpoints = [];
+    if (resolvedHost.includes(':')) {
+      endpoints.push(resolvedHost);
+    } else {
+      for (const p of WARP_PORTS) endpoints.push(`${resolvedHost}:${p}`);
+    }
+
+    for (const ep of endpoints) {
+      const conf = [
+        '[Interface]',
+        `PrivateKey = ${account.privateKey}`,
+        `Address = ${account.v4}/32`,
+        'DNS = 1.1.1.1',
+        'MTU = 1280',
+        '',
+        '[Peer]',
+        `PublicKey = ${account.peerPublicKey}`,
+        `Endpoint = ${ep}`,
+        'AllowedIPs = 0.0.0.0/0',
+        '',
+        '[Socks5]',
+        `BindAddress = 127.0.0.1:${WARP_SOCKS_PORT}`,
+        '',
+      ].join('\n');
+
+      try {
+        await startWireproxyWithConfig(binPath, conf, ep);
+        warpState.attempts.push({ endpoint: ep, ok: true, error: null });
+        return true;
+      } catch (e) {
+        console.warn(`[WARP] Failed ${ep}: ${e.message}`);
+        warpState.lastError = `[${ep}] ${e.message}`;
+        warpState.attempts.push({ endpoint: ep, ok: false, error: e.message });
+      }
+    }
+    return false;
+  })().catch((err) => {
+    warpState.ready = false;
+    warpState.lastError = err.message;
+    console.error('[WARP] Init error:', err.message);
+    return false;
+  }).finally(() => {
+    warpInitPromise = null;
+  });
+
+  return warpInitPromise;
+}
+
+process.on('SIGTERM', () => { stopWireproxy(); process.exit(0); });
+process.on('SIGINT', () => { stopWireproxy(); process.exit(0); });
+
 /* ================================================================== */
 /*  Proxy & Cookie Helpers                                            */
 /* ================================================================== */
 
 function parseProxyList() {
   const raw = (process.env.YT_PROXY || '').trim();
-  if (!raw) return [];
+  if (!raw) {
+    return process.env.DISABLE_WARP === '1' ? [] : ['__WARP__'];
+  }
   const items = raw.split(/[\r\n,;]+/).map((s) => s.trim()).filter(Boolean);
   const proxies = [];
   for (const item of items) {
-    if (item.toLowerCase() === 'direct') {
+    const low = item.toLowerCase();
+    if (low === 'warp') {
+      proxies.push('__WARP__');
+      continue;
+    }
+    if (low === 'direct') {
       proxies.push('');
       continue;
     }
@@ -103,6 +614,7 @@ function parseProxyList() {
 
 function maskProxy(proxyUrl) {
   if (!proxyUrl) return 'direct';
+  if (proxyUrl === '__WARP__' || proxyUrl === WARP_SOCKS_URL) return 'cloudflare_warp';
   try {
     const u = new URL(proxyUrl);
     return `${u.protocol}//${u.hostname}:${u.port || ''}`;
@@ -153,7 +665,7 @@ function getYtCookieFile() {
 }
 
 /* ================================================================== */
-/*  yt-dlp Bootstrap (uu tien Python3 zipapp cho Render Free)         */
+/*  yt-dlp Bootstrap (Python3 zipapp uu tien tren Render Free)        */
 /* ================================================================== */
 
 function detectPython3() {
@@ -168,25 +680,6 @@ function detectPython3() {
       return (major > 3 || (major === 3 && minor >= 9)) ? resolve(`${major}.${minor}`) : resolve(null);
     });
   });
-}
-
-async function downloadFile(url, destPath) {
-  const partPath = `${destPath}.part`;
-  const resp = await axios.get(url, {
-    responseType: 'stream',
-    maxRedirects: 5,
-    timeout: 60000,
-    headers: { 'User-Agent': SC_HEADERS['User-Agent'] },
-  });
-  await new Promise((resolve, reject) => {
-    const ws = fs.createWriteStream(partPath);
-    resp.data.on('error', reject);
-    ws.on('error', reject);
-    ws.on('finish', resolve);
-    resp.data.pipe(ws);
-  });
-  fs.chmodSync(partPath, 0o755);
-  fs.renameSync(partPath, destPath);
 }
 
 async function ensureYtDlp() {
@@ -324,7 +817,7 @@ async function searchYouTubeMeta(keyword) {
 }
 
 /* ================================================================== */
-/*  Layer 1: YouTube via YT_PROXY / direct (yt-dlp -> ffmpeg -> MP3)  */
+/*  Layer 1: YouTube via WARP / YT_PROXY (yt-dlp -> ffmpeg -> MP3)    */
 /* ================================================================== */
 
 function buildYtDlpArgs(info, videoUrl, proxyUrl, cookieFile, customClients) {
@@ -474,8 +967,8 @@ function startYtDlpPipeToFile(id, videoId, proxyUrl, cookieFile, info, customCli
 }
 
 async function tryYouTubeViaProxy(ytMeta, options = {}) {
-  const proxies = parseProxyList();
-  if (proxies.length === 0) return { entry: null, reason: 'YT_PROXY not set', attempts: [] };
+  const proxies = options.forceWarp ? ['__WARP__'] : parseProxyList();
+  if (proxies.length === 0) return { entry: null, reason: 'No proxy/WARP enabled', attempts: [] };
   if (!ffmpegPath || !fs.existsSync(ffmpegPath)) return { entry: null, reason: 'ffmpeg missing', attempts: [] };
 
   const info = await ensureYtDlp();
@@ -502,7 +995,19 @@ async function tryYouTubeViaProxy(ytMeta, options = {}) {
 
   for (let offset = 0; offset < maxTry; offset++) {
     const idx = (preferredProxyIdx + offset) % proxies.length;
-    const proxy = proxies[idx];
+    let proxy = proxies[idx];
+
+    if (proxy === '__WARP__') {
+      const warpOk = await ensureWarp(false);
+      if (!warpOk) {
+        const msg = warpState.lastError || 'Cloudflare WARP unavailable';
+        attempts.push({ proxy: 'cloudflare_warp', used_cookie: false, clients: customClients || 'default', ok: false, ms: 0, bytes: 0, error: msg });
+        lastErr = `[cloudflare_warp] ${msg}`;
+        lastYtError = lastErr;
+        continue;
+      }
+      proxy = WARP_SOCKS_URL;
+    }
 
     for (const cFile of cookieModes) {
       const tempId = crypto.randomBytes(8).toString('hex');
@@ -523,7 +1028,7 @@ async function tryYouTubeViaProxy(ytMeta, options = {}) {
         preferredProxyIdx = idx;
         preferredUseCookie = Boolean(cFile);
         lastYtError = null;
-        console.log(`[YT] OK (${maskProxy(proxy)}, cookie=${Boolean(cFile)}, clients=${customClients || 'default'}) first audio in ${first.ms}ms`);
+        console.log(`[YT] OK (${maskProxy(proxy)}, cookie=${Boolean(cFile)}) first audio in ${first.ms}ms`);
         return {
           id: tempId,
           attempts,
@@ -555,7 +1060,7 @@ async function tryYouTubeViaProxy(ytMeta, options = {}) {
     }
   }
 
-  return { entry: null, reason: lastErr || 'All YT_PROXY attempts failed', attempts };
+  return { entry: null, reason: lastErr || 'All proxy attempts failed', attempts };
 }
 
 /* ================================================================== */
@@ -1076,21 +1581,44 @@ function saveStreamEntry(entry, customId = null) {
 /*  HTTP Routes                                                       */
 /* ================================================================== */
 
-app.get('/', (req, res) => res.status(200).send('Xiaozhi YouTube Proxy + Relay v2.6 OK'));
+app.get('/', (req, res) => res.status(200).send('Xiaozhi YouTube WARP Proxy v2.7 OK'));
 app.get('/health', (req, res) => res.status(200).send('OK'));
 
+app.get('/debug_warp', async (req, res) => {
+  const forceRestart = req.query.refresh === '1';
+  const t0 = Date.now();
+  const ok = await ensureWarp(forceRestart);
+  return res.json({
+    version: '2.7',
+    ok,
+    ms: Date.now() - t0,
+    disabled_by_env: process.env.DISABLE_WARP === '1',
+    has_custom_warp_config: Boolean((process.env.WARP_CONFIG || '').trim()),
+    proxy: WARP_SOCKS_URL,
+    endpoint: warpState.endpoint,
+    trace: warpState.trace,
+    last_error: warpState.lastError,
+    attempts: warpState.attempts,
+    wireproxy_log_tail: warpState.stderrTail,
+    effective_yt_proxy: parseProxyList().map(maskProxy),
+  });
+});
+
 app.get('/debug_error', (req, res) => {
-  const proxies = parseProxyList();
   let cacheFiles = 0;
   try { cacheFiles = fs.readdirSync(YTDLP_CACHE_DIR).length; } catch (_) {}
   res.json({
-    version: '2.6',
+    version: '2.7',
     ffmpeg_path: ffmpegPath || null,
     yt_dlp_ready: Boolean(ytDlpInfo && fs.existsSync(ytDlpInfo.binPath)),
     yt_dlp_mode: ytDlpInfo ? (ytDlpInfo.usePython ? `python3_${ytDlpInfo.pythonVer}` : 'standalone_bin') : 'not_ready',
     yt_dlp_cache_entries: cacheFiles,
-    yt_proxy_count: proxies.length,
-    yt_proxies: proxies.map(maskProxy),
+    warp_ready: warpState.ready,
+    warp_endpoint: warpState.endpoint,
+    warp_ip: warpState.trace?.ip || null,
+    warp_status: warpState.trace?.warp || null,
+    warp_last_error: warpState.lastError,
+    yt_proxies: parseProxyList().map(maskProxy),
     has_yt_cookies: Boolean(getYtCookieFile()),
     yt_cookie_count: ytCookieCount,
     preferred_use_cookie: preferredUseCookie,
@@ -1107,13 +1635,16 @@ app.get('/debug_yt', async (req, res) => {
   const clients = (req.query.clients || '').trim();
   const cookieParam = req.query.cookie;
   const cookieMode = cookieParam === '0' ? 'none' : cookieParam === '1' ? 'only' : 'auto';
+  const forceWarp = req.query.mode === 'warp';
   const timeoutSec = Math.max(15, Math.min(90, parseInt(req.query.timeout || '45', 10) || 45));
 
-  const proxies = parseProxyList();
+  const proxies = forceWarp ? ['__WARP__'] : parseProxyList();
   const report = {
-    version: '2.6',
+    version: '2.7',
     video_id: videoId,
-    yt_proxy_count: proxies.length,
+    targets: proxies.map(maskProxy),
+    warp_ready: warpState.ready,
+    warp_ip: warpState.trace?.ip || null,
     timeout_sec: timeoutSec,
     proxy_test: null,
     relay_test: null,
@@ -1123,8 +1654,10 @@ app.get('/debug_yt', async (req, res) => {
     const t0 = Date.now();
     const resProxy = await tryYouTubeViaProxy(
       { videoId, duration: 270 },
-      { clients, cookieMode, timeoutMs: timeoutSec * 1000 }
+      { clients, cookieMode, forceWarp, timeoutMs: timeoutSec * 1000 }
     );
+    report.warp_ready = warpState.ready;
+    report.warp_ip = warpState.trace?.ip || null;
     if (resProxy.entry) {
       if (resProxy.entry.prepAbort) resProxy.entry.prepAbort();
       report.proxy_test = {
@@ -1144,10 +1677,10 @@ app.get('/debug_yt', async (req, res) => {
       };
     }
   } else {
-    report.proxy_test = { ok: false, skipped: 'Chua cau hinh bien moi truong YT_PROXY tren Render' };
+    report.proxy_test = { ok: false, skipped: 'No proxy or WARP configured' };
   }
 
-  if (req.query.relay === '1' || proxies.length === 0) {
+  if (req.query.relay === '1') {
     const t1 = Date.now();
     const resRelay = await tryPublicYouTubeRelays({ videoId, duration: 270 });
     report.relay_test = resRelay.track
@@ -1268,7 +1801,7 @@ app.get('/stream_pcm', async (req, res) => {
           audio_url: `/play/${id}.mp3`,
           lyric_url: zingLyricId ? `/lyric?id=${encodeURIComponent(zingLyricId)}` : '',
           duration: ytMeta.duration,
-          source: 'youtube',
+          source: viaProxy.entry.proxyUrl === WARP_SOCKS_URL ? 'youtube_warp' : 'youtube',
           ...buildMediaFields(''),
         });
       }
@@ -1337,7 +1870,7 @@ app.get('/play/:token', async (req, res) => {
   const entry = streamCache.get(id);
   if (!entry) return res.status(404).type('text/plain; charset=utf-8').send('Stream link expired');
 
-  const prepWaitMs = entry.mode === 'ytdlp_pipe' ? 25000 : 14000;
+  const prepWaitMs = entry.mode === 'ytdlp_pipe' ? 28000 : 14000;
   if (!entry.filePath && entry.prepPromise) {
     await Promise.race([entry.prepPromise, new Promise((r) => setTimeout(r, prepWaitMs))]);
   }
@@ -1537,7 +2070,10 @@ app.get('/lyric', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Xiaozhi YouTube Proxy + Relay v2.6 running on port ${PORT}`);
+  console.log(`Xiaozhi YouTube WARP Proxy v2.7 running on port ${PORT}`);
   getYtCookieFile();
-  if (parseProxyList().length > 0) ensureYtDlp();
+  ensureYtDlp();
+  if (parseProxyList().includes('__WARP__')) {
+    ensureWarp(false);
+  }
 });
