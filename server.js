@@ -3,6 +3,7 @@ const axios = require('axios');
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
+const path = require('path');
 const { spawn, execFile } = require('child_process');
 const ffmpegPath = require('ffmpeg-static');
 const ytSearch = require('yt-search');
@@ -15,6 +16,9 @@ const PORT = process.env.PORT || 5005;
 if (ffmpegPath) {
   try { fs.chmodSync(ffmpegPath, 0o755); } catch (_) {}
 }
+
+const TMP_AUDIO_DIR = path.join(os.tmpdir(), 'xiaozhi_mp3');
+try { fs.mkdirSync(TMP_AUDIO_DIR, { recursive: true }); } catch (_) {}
 
 process.on('unhandledRejection', (err) => console.error('UnhandledRejection:', err?.message || err));
 process.on('uncaughtException', (err) => console.error('UncaughtException:', err?.message || err));
@@ -36,6 +40,24 @@ let cachedScClientTime = 0;
 let cachedYtAgent = null;
 let ytAgentInit = false;
 
+function removeTmpFile(fp) {
+  if (!fp) return;
+  try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) {}
+}
+
+function pruneTmpFiles() {
+  try {
+    const files = fs.readdirSync(TMP_AUDIO_DIR)
+      .map((name) => {
+        const fp = path.join(TMP_AUDIO_DIR, name);
+        try { return { fp, mtime: fs.statSync(fp).mtimeMs }; } catch (_) { return null; }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const old of files.slice(3)) removeTmpFile(old.fp);
+  } catch (_) {}
+}
+
 function getYtAgent() {
   if (ytAgentInit) return cachedYtAgent;
   ytAgentInit = true;
@@ -51,17 +73,6 @@ function getYtAgent() {
     console.warn('Invalid YT_COOKIES JSON:', e.message);
   }
   return cachedYtAgent;
-}
-
-function saveStreamEntry(entry) {
-  const now = Date.now();
-  for (const [k, v] of streamCache.entries()) {
-    if (now - v.createdAt > CACHE_TTL_MS) streamCache.delete(k);
-  }
-  if (streamCache.size >= 20) streamCache.delete(streamCache.keys().next().value);
-  const id = crypto.randomBytes(8).toString('hex');
-  streamCache.set(id, { ...entry, createdAt: now });
-  return id;
 }
 
 function saveFrameCache(key, buf, contentType) {
@@ -147,6 +158,7 @@ async function searchYouTube(keyword) {
               ytInfo: info,
               ytFormat: picked,
               url: picked.url,
+              duration: ytMeta.duration,
               referer: 'https://www.youtube.com/',
             },
             ytReason: '',
@@ -287,7 +299,6 @@ function convertImageWithFfmpeg(imgBuf, size, isYtLetterbox, fmt) {
     if (!ffmpegPath || !fs.existsSync(ffmpegPath)) {
       return reject(new Error('ffmpeg-static missing'));
     }
-    // Ảnh YouTube hqdefault/hq1/hq2/hq3 là 480x360 có viền đen trên dưới 45px -> cắt tâm 270x270 để hết sạch viền đen
     const vf = isYtLetterbox
       ? `crop=min(iw\\,ih*0.75):min(iw\\,ih*0.75):(iw-min(iw\\,ih*0.75))/2:(ih-min(iw\\,ih*0.75))/2,scale=${size}:${size}:flags=lanczos`
       : `scale=${size}:${size}:force_original_aspect_ratio=increase:flags=lanczos,crop=${size}:${size}`;
@@ -346,7 +357,7 @@ function isAllowedArtworkUrl(rawUrl) {
 }
 
 /* ================================================================== */
-/*  HLS + Stream Pipe Helpers                                         */
+/*  HLS + Stream Pipe Helpers + Pre-encode MP3 (Content-Length)       */
 /* ================================================================== */
 
 async function writeToStdin(stream, buf) {
@@ -365,6 +376,27 @@ async function writeToStdin(stream, buf) {
     });
   }
   return !stream.destroyed && !stream.writableEnded;
+}
+
+async function fetchSegmentWithRetry(url, hdrs, range, signal, label) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const resp = await axios.get(url, {
+        responseType: 'arraybuffer',
+        timeout: 15000,
+        headers: range ? { ...hdrs, Range: range } : hdrs,
+        signal,
+      });
+      return Buffer.from(resp.data);
+    } catch (err) {
+      lastErr = err;
+      if (signal?.aborted) throw err;
+      console.warn(`[HLS] ${label} retry ${attempt}/3 failed: ${err.message}`);
+      await new Promise((r) => setTimeout(r, 400 * attempt));
+    }
+  }
+  throw lastErr;
 }
 
 async function feedHlsToFfmpeg(playlistUrl, ff, referer, state) {
@@ -412,25 +444,134 @@ async function feedHlsToFfmpeg(playlistUrl, ff, referer, state) {
   }
 
   if (items.length === 0) throw new Error('Empty HLS segments');
-  for (const seg of items) {
+  console.log(`[HLS] Start feeding ${items.length} segments`);
+  let sentSeg = 0;
+  for (let i = 0; i < items.length; i++) {
     if (state.aborted || ff.stdin.destroyed) break;
-    const resp = await axios.get(seg.url, {
-      responseType: 'arraybuffer',
-      timeout: 15000,
-      headers: seg.range ? { ...hdrs, Range: seg.range } : hdrs,
-      signal: state.ac.signal,
-    });
+    const seg = items[i];
+    const data = await fetchSegmentWithRetry(seg.url, hdrs, seg.range, state.ac.signal, `seg ${i + 1}/${items.length}`);
     if (state.aborted || ff.stdin.destroyed) break;
-    if (!(await writeToStdin(ff.stdin, Buffer.from(resp.data)))) break;
+    if (!(await writeToStdin(ff.stdin, data))) break;
+    sentSeg++;
   }
+  console.log(`[HLS] Finished feeding ${sentSeg}/${items.length} segments (aborted=${state.aborted})`);
   if (!ff.stdin.destroyed && !ff.stdin.writableEnded) ff.stdin.end();
+}
+
+function startPrepareMp3(id, entry) {
+  if (!entry || entry.mode === 'direct_mp3' || entry.prepPromise || !ffmpegPath || !fs.existsSync(ffmpegPath)) return;
+  const ytSec = parseInt(entry.ytInfo?.videoDetails?.lengthSeconds || 0, 10) || 0;
+  const dur = entry.duration || ytSec;
+  if (dur > 480) return; // Bài dài/nonstop (>8 phút) chạy stream trực tiếp
+
+  const outPath = path.join(TMP_AUDIO_DIR, `${id}.mp3`);
+  const state = { aborted: false, ac: new AbortController(), ytStream: null };
+  let stderrBuf = '';
+
+  const args = [
+    '-hide_banner', '-loglevel', 'warning',
+    '-fflags', '+genpts', '-analyzeduration', '1500000', '-probesize', '524288',
+    '-i', 'pipe:0',
+    '-vn', '-sn', '-dn', '-threads', '1',
+    '-c:a', 'libmp3lame', '-b:a', '96k', '-compression_level', '9', '-ar', '44100', '-ac', '2',
+    '-write_xing', '0', '-y', outPath,
+  ];
+
+  const ff = spawn(ffmpegPath, args, { stdio: ['pipe', 'ignore', 'pipe'] });
+  ff.stdin.on('error', () => {});
+  ff.stderr.on('data', (c) => { if (stderrBuf.length < 1500) stderrBuf += c.toString(); });
+
+  entry.prepAbort = () => {
+    state.aborted = true;
+    try { state.ac.abort(); } catch (_) {}
+    if (state.ytStream) { try { state.ytStream.destroy(); } catch (_) {} }
+    if (!ff.killed) { try { ff.kill('SIGKILL'); } catch (_) {} }
+    removeTmpFile(outPath);
+  };
+
+  const t0 = Date.now();
+  entry.prepPromise = new Promise((resolve) => {
+    ff.on('error', (err) => {
+      console.error(`[PREP] ${id} spawn error:`, err.message);
+      removeTmpFile(outPath);
+      resolve(false);
+    });
+    ff.on('close', (code) => {
+      if (state.aborted) { removeTmpFile(outPath); return resolve(false); }
+      try {
+        const st = fs.statSync(outPath);
+        if (code === 0 && st.size > 16384) {
+          entry.filePath = outPath;
+          entry.fileSize = st.size;
+          pruneTmpFiles();
+          console.log(`[PREP] ${id} ready: ${st.size} bytes in ${Date.now() - t0}ms`);
+          return resolve(true);
+        }
+      } catch (_) {}
+      console.warn(`[PREP] ${id} failed code=${code} stderr=${stderrBuf.slice(0, 300)}`);
+      removeTmpFile(outPath);
+      resolve(false);
+    });
+
+    if (entry.mode === 'youtube' && entry.ytInfo && entry.ytFormat) {
+      const ytStream = ytdl.downloadFromInfo(entry.ytInfo, { format: entry.ytFormat, highWaterMark: 1 << 18 });
+      state.ytStream = ytStream;
+      ytStream.on('error', (err) => {
+        console.error(`[PREP] ${id} YT error:`, err.message);
+        if (!ff.stdin.destroyed) ff.stdin.end();
+      });
+      ytStream.pipe(ff.stdin);
+    } else if (entry.isHls || /\.m3u8/i.test(entry.url)) {
+      feedHlsToFfmpeg(entry.url, ff, entry.referer, state).catch((err) => {
+        if (!state.aborted) console.error(`[PREP] ${id} HLS error:`, err.message);
+        if (!ff.stdin.destroyed) ff.stdin.end();
+      });
+    } else {
+      axios({
+        method: 'GET', url: entry.url, responseType: 'stream', maxRedirects: 5, timeout: 15000,
+        headers: { 'User-Agent': SC_HEADERS['User-Agent'], Referer: entry.referer || 'https://soundcloud.com/' },
+        signal: state.ac.signal,
+      }).then((upstream) => {
+        upstream.data.on('error', () => { if (!ff.stdin.destroyed) ff.stdin.end(); });
+        upstream.data.pipe(ff.stdin);
+      }).catch((err) => {
+        if (!state.aborted) console.error(`[PREP] ${id} upstream error:`, err.message);
+        if (!ff.stdin.destroyed) ff.stdin.end();
+      });
+    }
+  });
+}
+
+function saveStreamEntry(entry) {
+  const now = Date.now();
+  for (const [k, v] of streamCache.entries()) {
+    if (now - v.createdAt > CACHE_TTL_MS) {
+      if (v.prepAbort) v.prepAbort();
+      removeTmpFile(v.filePath);
+      streamCache.delete(k);
+    }
+  }
+  if (streamCache.size >= 20) {
+    const oldestKey = streamCache.keys().next().value;
+    const oldest = streamCache.get(oldestKey);
+    if (oldest) {
+      if (oldest.prepAbort) oldest.prepAbort();
+      removeTmpFile(oldest.filePath);
+    }
+    streamCache.delete(oldestKey);
+  }
+  const id = crypto.randomBytes(8).toString('hex');
+  const stored = { ...entry, createdAt: now };
+  streamCache.set(id, stored);
+  startPrepareMp3(id, stored);
+  return id;
 }
 
 /* ================================================================== */
 /*  HTTP Routes                                                       */
 /* ================================================================== */
 
-app.get('/', (req, res) => res.status(200).send('Xiaozhi YouTube + MV Proxy v2 OK'));
+app.get('/', (req, res) => res.status(200).send('Xiaozhi YouTube + MV Proxy v2.1 OK'));
 app.get('/health', (req, res) => res.status(200).send('OK'));
 
 app.get('/debug_error', (req, res) => {
@@ -540,7 +681,6 @@ app.get('/stream_pcm', async (req, res) => {
   const keyword = artist ? `${song} ${artist}` : song;
   if (!keyword) return res.status(400).json({ error: 'Missing song query' });
 
-  // Chạy song song tìm YouTube + tìm lời bài hát ZingMp3 (giới hạn 3.5s cho Zing để không làm chậm)
   const ytPromise = searchYouTube(keyword);
   const zingSearchPromise = withTimeout(ZingMp3.search(keyword), 3500, 'zing-search').catch(() => null);
 
@@ -563,7 +703,6 @@ app.get('/stream_pcm', async (req, res) => {
     return { youtube_id: '', cover_url: '', frames: [] };
   };
 
-  // 1. Ưu tiên phát nhạc trực tiếp từ YouTube
   if (yt.track && yt.ytMeta) {
     const id = saveStreamEntry(yt.track);
     return res.json({
@@ -577,7 +716,6 @@ app.get('/stream_pcm', async (req, res) => {
     });
   }
 
-  // 2. Dự phòng 1: ZingMp3 (vẫn gắn kèm 4 khung ảnh MV YouTube nếu yt-search tìm thấy)
   let zingReason = '';
   for (const item of zingSongs.slice(0, 3)) {
     try {
@@ -603,7 +741,6 @@ app.get('/stream_pcm', async (req, res) => {
     }
   }
 
-  // 3. Dự phòng 2: SoundCloud (vẫn gắn kèm 4 khung ảnh MV YouTube nếu có)
   try {
     const sc = await searchSoundCloud(keyword);
     if (sc.track) {
@@ -611,6 +748,7 @@ app.get('/stream_pcm', async (req, res) => {
         url: sc.track.url,
         mode: sc.track.mode,
         isHls: sc.track.isHls,
+        duration: sc.track.duration,
         referer: sc.track.referer,
       });
       return res.json({
@@ -642,10 +780,13 @@ app.get('/stream_pcm', async (req, res) => {
 
 app.head('/play/:token', (req, res) => {
   const id = req.params.token.replace(/\.mp3$/i, '');
-  if (!streamCache.has(id)) return res.status(404).end();
+  const entry = streamCache.get(id);
+  if (!entry) return res.status(404).end();
   res.setHeader('Content-Type', 'audio/mpeg');
+  if (entry.fileSize) res.setHeader('Content-Length', String(entry.fileSize));
   res.setHeader('Accept-Ranges', 'none');
   res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'close');
   return res.status(200).end();
 });
 
@@ -653,6 +794,29 @@ app.get('/play/:token', async (req, res) => {
   const id = req.params.token.replace(/\.mp3$/i, '');
   const entry = streamCache.get(id);
   if (!entry) return res.status(404).type('text/plain; charset=utf-8').send('Stream link expired');
+
+  // Chờ tối đa 8 giây để lấy file MP3 đã nén sẵn có Content-Length thật (tránh chunked)
+  if (!entry.filePath && entry.prepPromise) {
+    await Promise.race([entry.prepPromise, new Promise((r) => setTimeout(r, 8000))]);
+  }
+  if (entry.filePath && fs.existsSync(entry.filePath)) {
+    const st = fs.statSync(entry.filePath);
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Content-Length', String(st.size));
+    res.setHeader('Accept-Ranges', 'none');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'close');
+    const rs = fs.createReadStream(entry.filePath);
+    res.on('close', () => { if (!rs.destroyed) rs.destroy(); });
+    rs.on('error', () => { if (!res.writableEnded) res.end(); });
+    console.log(`[PLAY] ${id} serving cached MP3 (${st.size} bytes)`);
+    rs.pipe(res);
+    return;
+  }
+  if (entry.prepAbort) {
+    entry.prepAbort();
+    entry.prepAbort = null;
+  }
 
   try {
     if (entry.mode === 'direct_mp3') {
@@ -662,6 +826,7 @@ app.get('/play/:token', async (req, res) => {
       });
       res.setHeader('Content-Type', upstream.headers['content-type'] || 'audio/mpeg');
       if (upstream.headers['content-length']) res.setHeader('Content-Length', upstream.headers['content-length']);
+      res.setHeader('Connection', 'close');
       upstream.data.on('error', () => { if (!res.writableEnded) res.end(); });
       res.on('close', () => { if (!res.writableEnded) upstream.data.destroy(); });
       upstream.data.pipe(res);
@@ -677,14 +842,15 @@ app.get('/play/:token', async (req, res) => {
       '-fflags', '+genpts', '-analyzeduration', '1500000', '-probesize', '524288',
       '-i', 'pipe:0',
       '-vn', '-sn', '-dn', '-threads', '1',
-      '-c:a', 'libmp3lame', '-b:a', '128k', '-ar', '44100', '-ac', '2',
-      '-f', 'mp3', 'pipe:1',
+      '-c:a', 'libmp3lame', '-b:a', '96k', '-compression_level', '9', '-ar', '44100', '-ac', '2',
+      '-write_xing', '0', '-f', 'mp3', 'pipe:1',
     ];
 
     const state = { aborted: false, finished: false, ac: new AbortController(), ytStream: null };
     const ff = spawn(ffmpegPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     ff.stdin.on('error', () => {});
     let started = false;
+    let bytesSent = 0;
     let stderrBuf = '';
 
     const cleanup = () => {
@@ -722,8 +888,11 @@ app.get('/play/:token', async (req, res) => {
         res.setHeader('Content-Type', 'audio/mpeg');
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('Accept-Ranges', 'none');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.setHeader('Connection', 'close');
         res.flushHeaders();
       }
+      bytesSent += chunk.length;
       if (!res.write(chunk)) {
         ff.stdout.pause();
         res.once('drain', () => { if (!state.finished) ff.stdout.resume(); });
@@ -739,6 +908,7 @@ app.get('/play/:token', async (req, res) => {
     ff.on('close', (code, signal) => {
       clearTimeout(startTimer);
       try { state.ac.abort(); } catch (_) {}
+      console.log(`[PLAY] ${id} live closed code=${code} signal=${signal} bytes=${bytesSent} aborted=${state.aborted} stderr=${stderrBuf.slice(0, 300)}`);
       if (!started) {
         const mem = process.memoryUsage();
         sendFail(502, `ffmpeg exited with code=${code} signal=${signal} rss=${Math.round(mem.rss / 1048576)}MB\nstderr:\n${stderrBuf || '(empty)'}`);
@@ -751,6 +921,7 @@ app.get('/play/:token', async (req, res) => {
     res.on('close', () => {
       clearTimeout(startTimer);
       if (!res.writableEnded) {
+        console.warn(`[PLAY] ${id} client disconnected early after ${bytesSent} bytes`);
         state.aborted = true;
         state.finished = true;
         cleanup();
@@ -758,10 +929,7 @@ app.get('/play/:token', async (req, res) => {
     });
 
     if (entry.mode === 'youtube' && entry.ytInfo && entry.ytFormat) {
-      const ytStream = ytdl.downloadFromInfo(entry.ytInfo, {
-        format: entry.ytFormat,
-        highWaterMark: 1 << 18,
-      });
+      const ytStream = ytdl.downloadFromInfo(entry.ytInfo, { format: entry.ytFormat, highWaterMark: 1 << 18 });
       state.ytStream = ytStream;
       ytStream.on('error', (err) => {
         if (state.aborted || state.finished) return;
@@ -774,6 +942,7 @@ app.get('/play/:token', async (req, res) => {
         if (state.aborted || state.finished) return;
         clearTimeout(startTimer);
         cleanup();
+        console.error(`[PLAY] ${id} HLS feed failed after ${bytesSent} bytes:`, err.message);
         sendFail(502, `HLS feed error: ${err.message}\nstderr:\n${stderrBuf || '(empty)'}`);
         if (res.headersSent && !res.writableEnded) res.end();
       });
@@ -816,5 +985,5 @@ app.get('/lyric', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Xiaozhi YouTube + MV Proxy running on port ${PORT}`);
+  console.log(`Xiaozhi YouTube + MV Proxy v2.1 running on port ${PORT}`);
 });
