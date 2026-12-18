@@ -797,7 +797,7 @@ app.get('/play/:token', async (req, res) => {
 
   // Chờ tối đa 8 giây để lấy file MP3 đã nén sẵn có Content-Length thật (tránh chunked)
   if (!entry.filePath && entry.prepPromise) {
-    await Promise.race([entry.prepPromise, new Promise((r) => setTimeout(r, 8000))]);
+    await Promise.race([entry.prepPromise, new Promise((r) => setTimeout(r, 12000))]);
   }
   if (entry.filePath && fs.existsSync(entry.filePath)) {
     const st = fs.statSync(entry.filePath);
