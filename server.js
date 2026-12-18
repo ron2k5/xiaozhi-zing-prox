@@ -33,7 +33,8 @@ const WARP_SOCKS_URL = `socks5h://127.0.0.1:${WARP_SOCKS_PORT}`;
 const WARP_PORTS = [2408, 500, 1701, 4500];
 
 const DEFAULT_YT_CLIENTS = (process.env.YT_CLIENTS || 'web').trim();
-const YT_PREWAIT_MS = Math.max(0, Math.min(45000, parseInt(process.env.YT_PREWAIT_MS || '4000', 10) || 4000));
+const rawPrewait = process.env.YT_PREWAIT_MS !== undefined ? parseInt(process.env.YT_PREWAIT_MS, 10) : 4000;
+const YT_PREWAIT_MS = Number.isFinite(rawPrewait) ? Math.max(0, Math.min(45000, rawPrewait)) : 4000;
 const YT_FIRST_MP3_TIMEOUT_MS = Math.max(30000, Math.min(90000, parseInt(process.env.YT_TIMEOUT_MS || '55000', 10) || 55000));
 
 const ID3V2_EMPTY_HEADER = Buffer.from('49443303000000000000', 'hex');
@@ -91,7 +92,6 @@ let warpState = {
 function initSilentMp3Chunk() {
   if (!ffmpegPath || !fs.existsSync(ffmpegPath)) return;
   try {
-    // 0.25s stereo 16-bit 44100Hz PCM im lang -> nen thanh MP3 96kbps raw khong ID3/Xing
     const pcmSilence = Buffer.alloc(44100);
     const ff = spawn(ffmpegPath, [
       '-hide_banner', '-loglevel', 'error',
@@ -776,7 +776,7 @@ async function ensureYtDlp() {
 }
 
 /* ================================================================== */
-/*  General Helpers + Bo loc ban goc nang cap (v2.9)                  */
+/*  General Helpers + Bo loc ban goc                                  */
 /* ================================================================== */
 
 function saveFrameCache(key, buf, contentType) {
@@ -842,7 +842,6 @@ function scoreTrackTitle(title, keyword, durationSec, authorName = '', targetArt
     score += 60;
   }
 
-  // Khoa sat thoi luong khi fallback sang SoundCloud
   if (targetDuration > 0 && durationSec > 0) {
     const diff = Math.abs(durationSec - targetDuration);
     if (diff > 90) score += 120;
@@ -853,7 +852,6 @@ function scoreTrackTitle(title, keyword, durationSec, authorName = '', targetArt
     if (durationSec > 0 && durationSec < 90) score += 35;
   }
 
-  // Uu tien ten kenh khop voi ca si yeu cau
   if (ta && a) {
     const taShort = ta.split(' ').slice(0, 2).join(' ');
     if (a.includes(ta)) score -= 35;
@@ -916,7 +914,7 @@ function getCachedYtFile(videoId) {
 }
 
 /* ================================================================== */
-/*  Layer 1: YouTube Live-Streaming + Disk-Caching Job (v2.9)         */
+/*  Layer 1: YouTube Live-Streaming + Disk-Caching Job                */
 /* ================================================================== */
 
 function buildYtDlpArgs(info, videoUrl, proxyUrl, cookieFile, customClients) {
@@ -953,7 +951,6 @@ function createYtLiveMp3Job(id, videoId, proxyUrl, cookieFile, info, customClien
   const ytCmd = info.usePython ? 'python3' : info.binPath;
   const ytCmdArgs = info.usePython ? [info.binPath, ...ytArgs] : ytArgs;
 
-  // Raw MP3 (khong ID3/Xing) de noi lien mach sau frame im lang keep-alive
   const ffArgs = [
     '-hide_banner', '-loglevel', 'warning',
     '-fflags', '+genpts', '-analyzeduration', '500000', '-probesize', '131072',
@@ -1534,30 +1531,60 @@ function saveStreamEntry(entry, customId = null) {
     streamCache.delete(oldestKey);
   }
   const id = customId || crypto.randomBytes(8).toString('hex');
-  const stored = { ...entry, createdAt: now };
+  const stored = { ...entry, streamCompleted: false, createdAt: now };
   streamCache.set(id, stored);
   if (stored.mode === 'ffmpeg_mp3') startPrepareMp3(id, stored);
   return id;
 }
 
-function serveFileWithLength(res, filePath, label) {
+function serveFileWithLength(req, res, filePath, label, onFinished) {
   const st = fs.statSync(filePath);
+  const total = st.size;
+  const rangeHdr = req.headers.range;
+
   res.setHeader('Content-Type', 'audio/mpeg');
-  res.setHeader('Content-Length', String(st.size));
-  res.setHeader('Accept-Ranges', 'none');
+  res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'close');
-  const rs = fs.createReadStream(filePath);
+
+  let start = 0;
+  let end = total - 1;
+  let isPartial = false;
+
+  if (rangeHdr) {
+    const m = String(rangeHdr).match(/bytes=(\d*)-(\d*)/i);
+    if (m) {
+      start = m[1] ? parseInt(m[1], 10) : 0;
+      end = m[2] ? Math.min(total - 1, parseInt(m[2], 10)) : total - 1;
+      if (!Number.isFinite(start) || start >= total || start > end) {
+        res.setHeader('Content-Range', `bytes */${total}`);
+        return res.status(416).end();
+      }
+      isPartial = true;
+    }
+  }
+
+  const chunkSize = end - start + 1;
+  if (isPartial) {
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+  }
+  res.setHeader('Content-Length', String(chunkSize));
+
+  const rs = fs.createReadStream(filePath, { start, end });
   res.on('close', () => { if (!rs.destroyed) rs.destroy(); });
   rs.on('error', () => { if (!res.writableEnded) res.end(); });
-  console.log(`[PLAY] ${label} serving cached MP3 (${st.size} bytes)`);
+  rs.on('end', () => {
+    if (end >= total - 1 && onFinished) onFinished();
+  });
+
+  console.log(`[PLAY] ${label} serving cached MP3 (${isPartial ? `206 ${start}-${end}/${total}` : `${total} bytes`})`);
   rs.pipe(res);
 }
 
 async function streamTrackLive(id, track, res, options = {}) {
   const headersAlreadySent = Boolean(options.headersAlreadySent || res.headersSent);
 
-  // Chi direct_mp3 khi CHUA gui header (khong tron raw MP3 khac bitrate sau silent keep-alive)
   if (track.mode === 'direct_mp3' && !headersAlreadySent) {
     const upstream = await axios({
       method: 'GET', url: track.url, responseType: 'stream', maxRedirects: 5, timeout: 15000,
@@ -1566,6 +1593,7 @@ async function streamTrackLive(id, track, res, options = {}) {
     res.setHeader('Content-Type', upstream.headers['content-type'] || 'audio/mpeg');
     if (upstream.headers['content-length']) res.setHeader('Content-Length', upstream.headers['content-length']);
     res.setHeader('Connection', 'close');
+    upstream.data.on('end', () => { if (options.onFinished) options.onFinished(); });
     upstream.data.on('error', () => { if (!res.writableEnded) res.end(); });
     res.on('close', () => { if (!res.writableEnded) upstream.data.destroy(); });
     upstream.data.pipe(res);
@@ -1654,6 +1682,9 @@ async function streamTrackLive(id, track, res, options = {}) {
       sendFail(502, `ffmpeg exited code=${code} signal=${signal}\n${stderrBuf}`);
     } else if (!state.finished) {
       state.finished = true;
+      if (code === 0 && !state.aborted && bytesSent > 16384 && options.onFinished) {
+        options.onFinished();
+      }
       if (!res.writableEnded) res.end();
     }
   });
@@ -1695,7 +1726,7 @@ async function streamTrackLive(id, track, res, options = {}) {
 /*  HTTP Routes                                                       */
 /* ================================================================== */
 
-app.get('/', (req, res) => res.status(200).send('Xiaozhi YouTube WARP Proxy v2.9 OK'));
+app.get('/', (req, res) => res.status(200).send('Xiaozhi YouTube WARP Proxy v2.9.1 OK'));
 app.get('/health', (req, res) => res.status(200).send('OK'));
 
 app.get('/debug_warp', async (req, res) => {
@@ -1703,7 +1734,7 @@ app.get('/debug_warp', async (req, res) => {
   const t0 = Date.now();
   const ok = await ensureWarp(forceRestart);
   return res.json({
-    version: '2.9',
+    version: '2.9.1',
     ok,
     ms: Date.now() - t0,
     disabled_by_env: process.env.DISABLE_WARP === '1',
@@ -1721,7 +1752,7 @@ app.get('/debug_error', (req, res) => {
   let cacheFiles = 0;
   try { cacheFiles = fs.readdirSync(YTDLP_CACHE_DIR).length; } catch (_) {}
   res.json({
-    version: '2.9',
+    version: '2.9.1',
     ffmpeg_path: ffmpegPath || null,
     silent_mp3_ready: Boolean(silentMp3Chunk),
     silent_mp3_bytes: silentMp3Chunk ? silentMp3Chunk.length : 0,
@@ -1755,11 +1786,11 @@ app.get('/debug_yt', async (req, res) => {
   const timeoutSec = Math.max(15, Math.min(90, parseInt(req.query.timeout || '60', 10) || 60));
 
   const info = await ensureYtDlp();
-  if (!info) return res.json({ version: '2.9', ok: false, error: lastYtError || 'yt-dlp unavailable' });
+  if (!info) return res.json({ version: '2.9.1', ok: false, error: lastYtError || 'yt-dlp unavailable' });
 
   const resolved = await resolveProxyForYt(forceWarp);
   if (resolved.error) {
-    return res.json({ version: '2.9', ok: false, video_id: videoId, error: resolved.error });
+    return res.json({ version: '2.9.1', ok: false, video_id: videoId, error: resolved.error });
   }
 
   const cookieFile = cookieParam === '0' ? null : getYtCookieFile();
@@ -1769,7 +1800,7 @@ app.get('/debug_yt', async (req, res) => {
   if (!job.done) job.abort('debug_test_done');
 
   return res.json({
-    version: '2.9',
+    version: '2.9.1',
     video_id: videoId,
     ok: first.ok,
     proxy: maskProxy(resolved.proxy),
@@ -1882,7 +1913,6 @@ app.get('/stream_pcm', async (req, res) => {
   let ytReason = '';
 
   if (ytMeta && ytMeta.videoId) {
-    // 1. Kiem tra cache MP3 YouTube da nen san (phat tuc thi < 1s)
     const cachedFile = getCachedYtFile(ytMeta.videoId);
     if (cachedFile) {
       const id = saveStreamEntry({
@@ -1903,7 +1933,6 @@ app.get('/stream_pcm', async (req, res) => {
       });
     }
 
-    // 2. Khoi dong yt-dlp + ffmpeg chay nen qua Cloudflare WARP
     const info = await ensureYtDlp();
     const resolved = info ? await resolveProxyForYt(false) : { proxy: null, error: 'yt-dlp unavailable' };
 
@@ -1922,9 +1951,8 @@ app.get('/stream_pcm', async (req, res) => {
 
       activeYtJob = job;
 
-      const preWait = req.query.wait !== undefined
-        ? Math.max(0, Math.min(45000, parseInt(req.query.wait, 10) || 0))
-        : YT_PREWAIT_MS;
+      const parsedWait = req.query.wait !== undefined ? parseInt(req.query.wait, 10) : YT_PREWAIT_MS;
+      const preWait = Number.isFinite(parsedWait) ? Math.max(0, Math.min(45000, parsedWait)) : YT_PREWAIT_MS;
 
       const early = preWait > 0
         ? await Promise.race([
@@ -1961,7 +1989,6 @@ app.get('/stream_pcm', async (req, res) => {
     }
   }
 
-  // 3. Du phong SoundCloud ban goc (khop thoi luong YouTube neu co)
   try {
     const sc = await searchSoundCloud(keyword, artist, ytMeta?.duration || 0);
     if (sc.track) {
@@ -1996,10 +2023,15 @@ app.head('/play/:token', (req, res) => {
   const id = req.params.token.replace(/\.mp3$/i, '');
   const entry = streamCache.get(id);
   if (!entry) return res.status(404).end();
+  if (entry.streamCompleted) return res.status(410).end();
   res.setHeader('Content-Type', 'audio/mpeg');
   const size = entry.fileSize || (entry.job?.done && entry.job?.ok ? entry.job.fileSize : 0);
-  if (size) res.setHeader('Content-Length', String(size));
-  res.setHeader('Accept-Ranges', 'none');
+  if (size) {
+    res.setHeader('Content-Length', String(size));
+    res.setHeader('Accept-Ranges', 'bytes');
+  } else {
+    res.setHeader('Accept-Ranges', 'none');
+  }
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'close');
   return res.status(200).end();
@@ -2010,9 +2042,17 @@ app.get('/play/:token', async (req, res) => {
   const entry = streamCache.get(id);
   if (!entry) return res.status(404).type('text/plain; charset=utf-8').send('Stream link expired');
 
-  // 1. Da co san file MP3 tren dia (phat tuc thi co Content-Length)
+  // Chan ESP32 tu dong reconnect roi phat lap lai tu dau sau khi bai da gui het
+  if (entry.streamCompleted) {
+    console.log(`[PLAY] ${id} blocked post-EOF reconnect (prevent replay loop)`);
+    return res.status(410).type('text/plain; charset=utf-8').send('Stream already completed');
+  }
+
+  // 1. Da co san file MP3 tren dia (phat tuc thi co Content-Length + Range)
   if (entry.filePath && fs.existsSync(entry.filePath)) {
-    return serveFileWithLength(res, entry.filePath, id);
+    return serveFileWithLength(req, res, entry.filePath, id, () => {
+      entry.streamCompleted = true;
+    });
   }
 
   // 2. Luong YouTube live-streaming + keep-alive chong timeout 30s tren ESP32
@@ -2083,9 +2123,10 @@ app.get('/play/:token', async (req, res) => {
     if (clientClosed) return;
 
     if (first.ok) {
-      // Neu chua gui header va file da nen xong hoan toan -> phuc vu file co Content-Length
       if (!headersFlushed && job.done && job.ok && job.filePath && fs.existsSync(job.filePath)) {
-        return serveFileWithLength(res, job.filePath, id);
+        return serveFileWithLength(req, res, job.filePath, id, () => {
+          entry.streamCompleted = true;
+        });
       }
 
       if (!headersFlushed) {
@@ -2110,11 +2151,13 @@ app.get('/play/:token', async (req, res) => {
         const rs = fs.createReadStream(job.filePath);
         res.on('close', () => { if (!rs.destroyed) rs.destroy(); });
         rs.on('error', () => { if (!res.writableEnded) res.end(); });
+        rs.on('end', () => { entry.streamCompleted = true; });
         rs.pipe(res);
         return;
       }
 
       if (job.done) {
+        if (job.ok) entry.streamCompleted = true;
         if (!res.writableEnded) res.end();
         return;
       }
@@ -2125,8 +2168,9 @@ app.get('/play/:token', async (req, res) => {
             try { res.write(chunk); } catch (_) {}
           }
         },
-        onEnd() {
+        onEnd(ok) {
           job.listeners.delete(listener);
+          if (ok) entry.streamCompleted = true;
           if (!res.writableEnded) res.end();
         },
       };
@@ -2137,14 +2181,17 @@ app.get('/play/:token', async (req, res) => {
       return;
     }
 
-    // YouTube that bai trong luc chay nen -> chuyen sang SoundCloud (khop thoi luong + ca si)
+    // YouTube that bai trong luc chay nen -> chuyen sang SoundCloud
     console.warn(`[PLAY] ${id} YouTube job failed (${first.error}), falling back to SoundCloud ...`);
     if (entry.keyword) {
       try {
         const sc = await searchSoundCloud(entry.keyword, entry.targetArtist || '', entry.duration || 0);
         if (sc.track && !clientClosed) {
           console.log(`[PLAY] ${id} SoundCloud fallback OK: ${sc.track.title} (${sc.track.duration}s)`);
-          return await streamTrackLive(id, sc.track, res, { headersAlreadySent: headersFlushed });
+          return await streamTrackLive(id, sc.track, res, {
+            headersAlreadySent: headersFlushed,
+            onFinished: () => { entry.streamCompleted = true; },
+          });
         }
       } catch (e) {
         console.error(`[PLAY] ${id} SoundCloud fallback error:`, e.message);
@@ -2162,7 +2209,9 @@ app.get('/play/:token', async (req, res) => {
     await Promise.race([entry.prepPromise, new Promise((r) => setTimeout(r, 14000))]);
   }
   if (entry.filePath && fs.existsSync(entry.filePath)) {
-    return serveFileWithLength(res, entry.filePath, id);
+    return serveFileWithLength(req, res, entry.filePath, id, () => {
+      entry.streamCompleted = true;
+    });
   }
   if (entry.prepAbort) {
     entry.prepAbort();
@@ -2170,7 +2219,9 @@ app.get('/play/:token', async (req, res) => {
   }
 
   try {
-    await streamTrackLive(id, entry, res);
+    await streamTrackLive(id, entry, res, {
+      onFinished: () => { entry.streamCompleted = true; },
+    });
   } catch (err) {
     lastPlayError = { time: new Date().toISOString(), msg: err.message };
     if (!res.headersSent) res.status(502).type('text/plain; charset=utf-8').send(`Stream failed: ${err.message}`);
@@ -2194,7 +2245,7 @@ app.get('/lyric', async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Xiaozhi YouTube WARP Proxy v2.9 running on port ${PORT} (clients=${DEFAULT_YT_CLIENTS}, prewait=${YT_PREWAIT_MS}ms)`);
+  console.log(`Xiaozhi YouTube WARP Proxy v2.9.1 running on port ${PORT} (clients=${DEFAULT_YT_CLIENTS}, prewait=${YT_PREWAIT_MS}ms)`);
   initSilentMp3Chunk();
   getYtCookieFile();
   ensureYtDlp();
