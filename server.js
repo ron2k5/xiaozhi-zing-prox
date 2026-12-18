@@ -80,6 +80,10 @@ function parseProxyList() {
   const items = raw.split(/[\r\n,;]+/).map((s) => s.trim()).filter(Boolean);
   const proxies = [];
   for (const item of items) {
+    if (item.toLowerCase() === 'direct') {
+      proxies.push('');
+      continue;
+    }
     if (/^(https?|socks4a?|socks5h?):\/\//i.test(item)) {
       proxies.push(item);
       continue;
